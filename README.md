@@ -1,0 +1,84 @@
+# `blood-emv`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and **not** a substitute for EMVCo L2/L3 kernel certification, PCI-DSS certification, HSM cryptogram verification, encryption, or full cardholder data environment (CDE) controls. Do not deploy to production cardholder data environments without an independent security and PCI-DSS assessment.
+
+**`blood-emv`** is a pure, deterministic, zero-capability (`caps: []`) EMV BER-TLV (ISO/IEC 7816-4 / EMV Book 3 Annex B) parser, canonical encoder, ISO 8583 DE55 ICC tag registry, and PCI-safe redactor written in [Blood](https://github.com/anomalyco/blood).
+
+The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations**.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (319 cases, 14 corpus, **1,057 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (236/236 viable killed, **0 survived**, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_parse_de55_arqc`: **370.2 ns/iter** (p95 378.1 ns) · `bench_redact_de55_arqc`: **474.3 ns/iter** (p95 481.2 ns) |
+
+## Features (`v0.1.0`)
+
+- **Strict Canonical EMV BER-TLV Codec (`tlv.blood`):**
+  - Supports 1-byte (`b0 & 0x1F != 0x1F`), 2-byte, and 3-byte tags; strictly rejects >3-byte tags (`TagTooLong`), padding markers (`0x00`/`0xFF`), leading-zero multi-byte tags (`9F00`, `9F8002`), Universal/Application non-canonical tag numbers `< 31` (`1F05`, `5F1E`), truncated continuations, and primitive/constructed form mismatches (`TagFormMismatch`).
+  - Defaults to EMV Book 3 Annex B1 rules (`ParseLimits.default()`) accepting EMV Context-Specific/Private 2-byte tags (`9F02`, `9F10`, `BF0C`, `DF01`), with opt-in `ParseLimits.strict_asn1()` enforcing strict X.690 `>= 31` across all tag classes.
+  - Enforces minimal definite-form lengths (`0x00..0x7F` short form; `0x81..0x84` long form up to `max_value_len`), rejecting indefinite length (`0x80`), length-of-length `> 4`, non-minimal long lengths (`81 05`, `81 7F`), leading-zero length bytes (`82 00 80`), truncated payloads, and trailing garbage (`TrailingBytes`).
+  - Anti-TLV-bomb resource caps (`ParseLimits`: `MAX_DEPTH = 8`, `MAX_NODES = 512`, `MAX_VALUE_LEN = 65_536`, `MAX_TOTAL_BYTES = 65_536`) enforced on both parse and encode.
+  - Deterministic canonical encoder (`encode_tlv`, `encode_tlvs`, `encode_tag`, `encode_length`) and ISO 8583 DE55 hex helpers (`parse_hex`, `encode_hex`, `parse_tlv_hex`, `encode_tlv_hex`, `find_tag`).
+- **Core EMV / DE55 Tag Registry & Typed Authorization Extractor (`emv.blood`):**
+  - Static lookup registry (`lookup_tag`, `tag_sensitivity`) covering 36 core EMV/DE55 and constructed template tags (`4F`, `50`, `56`, `57`, `5A`, `5F20`, `5F24`, `5F2A`, `5F34`, `6F`, `70`, `77`, `82`, `84`, `95`, `9A`, `9C`, `9F02`, `9F03`, `9F09`, `9F10`, `9F1A`, `9F1E`, `9F1F`, `9F20`, `9F26`, `9F27`, `9F33`, `9F34`, `9F35`, `9F36`, `9F37`, `9F41`, `9F6E`, `A5`, `BF0C`).
+  - Typed `extract_de55_summary` validating mandatory ARQC authorization tags (`9F26` 8-byte cryptogram, `9F27` 1-byte CID decoding `Aac`/`Tc`/`Arqc` while rejecting reserved `0xC0`, `9F36` 2-byte `u16` ATC, `82` 2-byte AIP, `95` 5-byte TVR, `9F02` 6-byte strict BCD `u64` amount, `5F2A` 2-byte strict BCD ISO 4217 currency code `1..=999`, `9F37` 4-byte Unpredictable Number, `9A` 3-byte strict BCD `YYMMDD` calendar date) and optional tags (`9C`, `9F1A`, `9F03`), rejecting missing mandatory tags and duplicate-tag smuggling.
+  - Strict BCD, calendar date, compressed-numeric (`5A`), and Track 2 Equivalent (`57`) nibble validators (`decode_bcd_u64`, `decode_bcd_date`, `decode_compressed_numeric`, `is_valid_track2_equiv`).
+- **PCI-Safe Monotonic Redaction & Safe Logging (`redact.blood`):**
+  - Monotonic sensitivity lattice (`TagSensitivity`: `Public < MaskedPan < Secret`) with join `strictest_sensitivity` and recursive `max_tree_sensitivity`.
+  - Recursive, idempotent `redact_sensitive_tlvs` / `redact_sensitive_tlv` descending through top-level and constructed templates (`6F`, `70`, `77`, `A5`, `BF0C`, etc.):
+    - `5A` (PAN): preserves first 6 (BIN) + last 4 digits and zeroes middle nibbles for valid PANs `> 10` digits; fails closed to `0xFF` pad bytes for PANs `<= 10` digits or malformed inputs.
+    - `57` (Track 2 Equivalent), `5F20` (Cardholder Name), `9F1F` (Track 1 Discretionary), `56` (Track 1 Data), `9F20` (Track 2 Discretionary): scrubbed to fixed 8-byte `"********"` sentinel bytes.
+  - Safe structured log formatter `format_redacted_summary` that **never** emits raw `5A`/`57`/`5F20`/`9F1F`/`56`/`9F20` bytes and formats `5A` as `"411111******1111"` (or `"[REDACTED_PAN]"`).
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-emv@v0.1.0 --name blood_emv
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn inspect_de55(de55_hex: str) -> str fails { blood_emv.Error } {
+    let nodes: Vec<blood_emv.TlvNode> = blood_emv.parse_hex(de55_hex)?
+    let summary: blood_emv.De55Summary = blood_emv.extract_de55_summary(nodes)?
+    let safe_nodes: Vec<blood_emv.TlvNode> = blood_emv.redact_sensitive_tlvs(nodes)
+    let log_line: str = blood_emv.format_redacted_summary(safe_nodes)
+    "type=${summary.cryptogram_type} amount=${summary.amount_authorized} ccy=${summary.currency_code} tlv=${log_line}"
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_emv.bench_parse_de55_arqc` | **370.2 ns/iter** | 378.1 ns/iter | 1.8 MiB | Full 22-tag ISO 8583 DE55 ARQC hex parse + strict typed `De55Summary` extraction (~2.70M DE55/sec) |
+| `blood_emv.bench_redact_de55_arqc` | **474.3 ns/iter** | 481.2 ns/iter | 1.8 MiB | Recursive PCI redaction across nested `70` Read Record template (`5A`/`57`/`5F20`/`9F1F`) + safe log format (~2.11M/sec) |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

@@ -1,0 +1,211 @@
+namespace blood_emv
+
+/// Fixed-length sentinel byte sequence (`"********"`) used to scrub secret cardholder tags
+/// (`57`, `5F20`, `9F1F`, `56`, `9F20`) without leaking original field length.
+pub const REDACTED_SENTINEL_LEN: u64 = 8
+
+/// Monotonic lattice join (`a ⊔ b`) returning the stricter of two `TagSensitivity` levels.
+/// Never downgrades `Secret` or `MaskedPan` to a weaker level.
+pub fn strictest_sensitivity(a: TagSensitivity, b: TagSensitivity) -> TagSensitivity {
+    match a {
+        .Secret => TagSensitivity.Secret
+        .MaskedPan => match b {
+            .Secret => TagSensitivity.Secret
+            _ => TagSensitivity.MaskedPan
+        }
+        .Public => b
+    }
+}
+
+priv fn make_sentinel_bytes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(REDACTED_SENTINEL_LEN)
+    for _ in 0..REDACTED_SENTINEL_LEN {
+        out.push('*')
+    }
+    out
+}
+
+priv fn make_pad_ff_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        out.push(0xFFu8)
+    }
+    out
+}
+
+/// Counts valid decimal digits in EMV compressed-numeric PAN bytes (`5A`).
+/// Returns `0` on empty or malformed inputs (fail-closed).
+priv fn count_valid_pan_digits(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    let digits: u64 = 0
+    let seen_pad: bool = false
+    for i in 0..n {
+        let hi: u8 = raw[i] >> 4
+        let lo: u8 = raw[i] & 0x0Fu8
+        if hi == 0x0Fu8 {
+            seen_pad = true
+        } else if hi > 9u8 || seen_pad {
+            return 0
+        } else {
+            digits += 1
+        }
+        if lo == 0x0Fu8 {
+            seen_pad = true
+        } else if lo > 9u8 || seen_pad {
+            return 0
+        } else {
+            digits += 1
+        }
+    }
+    digits
+}
+
+priv fn mask_nibble_at(nib: u8, idx: u64, d_len: u64) -> u8 {
+    if nib == 0x0Fu8 {
+        0x0Fu8
+    } else if idx < 6 || idx >= d_len - 4 {
+        nib
+    } else {
+        0u8
+    }
+}
+
+/// Redacts Tag `5A` (Application PAN) BCD bytes in place of raw PAN digits:
+/// - For valid compressed-numeric PANs with `> 10` digits, retains the first 6 (BIN) and last 4
+///   digits and zeroes every middle nibble (`0x0`) while preserving trailing `0xF` padding.
+/// - For PANs with `<= 10` digits or any malformed bytes, fails closed by filling with `0xFF`
+///   compressed-numeric pad bytes (so zero digits are retained and re-formatting always yields
+///   `"[REDACTED_PAN]"`).
+/// Idempotent: applying `mask_pan_bcd_bytes` twice produces the identical byte vector.
+pub fn mask_pan_bcd_bytes(raw: [u8]) -> Vec<u8> {
+    let n: u64 = raw.len()
+    let d_len: u64 = count_valid_pan_digits(raw)
+    if d_len <= 10 {
+        return make_pad_ff_bytes(n)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let hi: u8 = raw[i] >> 4
+        let lo: u8 = raw[i] & 0x0Fu8
+        let m_hi: u8 = mask_nibble_at(hi, i * 2, d_len)
+        let m_lo: u8 = mask_nibble_at(lo, i * 2 + 1, d_len)
+        out.push((m_hi << 4) | m_lo)
+    }
+    out
+}
+
+priv fn push_masked_pan_nibble(nib: u8, idx: u64, d_len: u64, mut out: std.bytes.Bytes) {
+    if nib != 0x0Fu8 {
+        if idx < 6 || idx >= d_len - 4 {
+            out.push_byte('0' + nib)
+        } else {
+            out.push_byte('*')
+        }
+    }
+}
+
+/// Formats Tag `5A` (Application PAN) BCD bytes as a PCI-safe masked string (e.g.
+/// `"411111******1111"`). Fails closed to `"[REDACTED_PAN]"` for PANs with `<= 10` digits or any
+/// malformed compressed-numeric bytes.
+pub fn mask_pan_tlv_value(raw: [u8]) -> str {
+    let d_len: u64 = count_valid_pan_digits(raw)
+    if d_len <= 10 {
+        return "[REDACTED_PAN]"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d_len)
+    for i in 0..raw.len() {
+        let hi: u8 = raw[i] >> 4
+        let lo: u8 = raw[i] & 0x0Fu8
+        push_masked_pan_nibble(hi, i * 2, d_len, mut out)
+        push_masked_pan_nibble(lo, i * 2 + 1, d_len, mut out)
+    }
+    out.to_str() ?? "[REDACTED_PAN]"
+}
+
+/// Recursively redacts sensitive PCI/cardholder tags inside a single BER-TLV node (including
+/// arbitrary nested constructed templates such as `6F`, `70`, `77`, `A5`, `BF0C`):
+/// - `5A` (PAN): masks middle nibbles to `0x0` (or all zero if `<= 10` digits / malformed).
+/// - `57` (Track 2 Equivalent), `5F20` (Cardholder Name), `9F1F` (Track 1 Discretionary),
+///   `56` (Track 1 Data), `9F20` (Track 2 Discretionary): scrubbed to fixed `"********"` bytes.
+pub fn redact_sensitive_tlv(node: TlvNode) -> TlvNode {
+    match node {
+        .Constructed(tag, children) => {
+            TlvNode.Constructed(tag, redact_sensitive_tlvs(children))
+        }
+        .Primitive(tag, val) => {
+            match tag_sensitivity(tag) {
+                .MaskedPan => TlvNode.Primitive(tag, mask_pan_bcd_bytes(val))
+                .Secret => TlvNode.Primitive(tag, make_sentinel_bytes())
+                .Public => TlvNode.Primitive(tag, val.clone())
+            }
+        }
+    }
+}
+
+/// Recursively redacts all sensitive cardholder tags across a sequence of BER-TLV nodes.
+/// Monotonic and idempotent: `redact_sensitive_tlvs(redact_sensitive_tlvs(x)) == redact_sensitive_tlvs(x)`.
+pub fn redact_sensitive_tlvs(nodes: [TlvNode]) -> Vec<TlvNode> {
+    let out: Vec<TlvNode> = Vec.with_capacity<TlvNode>(nodes.len())
+    for node in nodes {
+        out.push(redact_sensitive_tlv(node))
+    }
+    out
+}
+
+/// Computes the strictest `TagSensitivity` present anywhere in a BER-TLV node sequence
+/// (recursively traversing constructed templates).
+pub fn max_tree_sensitivity(nodes: [TlvNode]) -> TagSensitivity {
+    let acc: TagSensitivity = TagSensitivity.Public
+    for node in nodes {
+        match node {
+            .Primitive(tag, _) => {
+                acc = strictest_sensitivity(acc, tag_sensitivity(tag))
+            }
+            .Constructed(_, children) => {
+                acc = strictest_sensitivity(acc, max_tree_sensitivity(children))
+            }
+        }
+    }
+    acc
+}
+
+priv fn format_secret_label(tag: u32) -> str {
+    match tag {
+        0x57u32 | 0x9F20u32 => "[REDACTED_TRACK2]"
+        0x5F20u32 => "[REDACTED_NAME]"
+        _ => "[REDACTED_TRACK1]"
+    }
+}
+
+priv fn write_redacted_nodes(nodes: [TlvNode], mut out: std.bytes.Bytes) {
+    for i in 0..nodes.len() {
+        if i != 0 {
+            out.push_byte(' ')
+        }
+        match nodes[i] {
+            .Primitive(tag, val) => {
+                out.push_str(tag_to_hex(tag))
+                out.push_byte('=')
+                match tag_sensitivity(tag) {
+                    .MaskedPan => out.push_str(mask_pan_tlv_value(val))
+                    .Secret => out.push_str(format_secret_label(tag))
+                    .Public => out.push_str(bytes_to_hex(val))
+                }
+            }
+            .Constructed(tag, children) => {
+                out.push_str(tag_to_hex(tag))
+                out.push_str("={")
+                write_redacted_nodes(children, mut out)
+                out.push_byte('}')
+            }
+        }
+    }
+}
+
+/// Formats a BER-TLV node sequence into a deterministic single-line structured log string that
+/// NEVER emits raw values for sensitive cardholder tags (`5A`, `57`, `5F20`, `9F1F`, `56`, `9F20`).
+pub fn format_redacted_summary(nodes: [TlvNode]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_redacted_nodes(nodes, mut out)
+    out.to_str() ?? "[REDACTED]"
+}

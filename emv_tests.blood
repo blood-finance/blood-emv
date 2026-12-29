@@ -1,0 +1,953 @@
+namespace blood_emv
+
+priv fn must_hex(hex: str) -> Vec<u8> {
+    let res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    assert res is .Ok(_)
+    if res is .Ok(bs) { bs } else { Vec.new<u8>() }
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len() == 0 {
+        return true
+    }
+    if n.len() > h.len() {
+        return false
+    }
+    let limit: u64 = h.len() - n.len() + 1
+    for i in 0..limit {
+        let matched: bool = true
+        for j in 0..n.len() {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Realistic ISO 8583 DE55 EMV ARQC authorization payload (hex):
+/// - 9F26 (8): A1B2C3D4E5F60718 (Application Cryptogram)
+/// - 9F27 (1): 80 (CID = ARQC)
+/// - 9F10 (7): 06010A03A00000 (Issuer Application Data)
+/// - 9F37 (4): 11223344 (Unpredictable Number)
+/// - 9F36 (2): 0042 (ATC = 66)
+/// - 95   (5): 8000048000 (TVR)
+/// - 9A   (3): 261229 (Transaction Date = 2026-12-29)
+/// - 9C   (1): 00 (Purchase)
+/// - 9F02 (6): 000000012500 (Amount Authorized = 12500 minor units = $125.00)
+/// - 5F2A (2): 0840 (Currency = 840 USD)
+/// - 82   (2): 5C00 (AIP)
+/// - 9F1A (2): 0840 (Terminal Country Code = 840 US)
+/// - 9F03 (6): 000000000500 (Amount Other = 500 minor units)
+/// - 9F33 (3): E0F8C8 (Terminal Capabilities)
+/// - 9F34 (3): 420300 (CVM Results)
+/// - 9F35 (1): 22 (Terminal Type)
+/// - 9F1E (8): 3132333435363738 (IFD Serial "12345678")
+/// - 84   (7): A0000000031010 (Visa Credit AID)
+/// - 9F09 (2): 008C (App Version)
+/// - 9F41 (4): 00000123 (Txn Sequence Counter)
+/// - 9F6E (4): 20700000 (Form Factor Indicator)
+/// - 5F34 (1): 01 (PAN Sequence Number)
+priv fn sample_de55_arqc_hex() -> str {
+    "9F2608A1B2C3D4E5F607189F2701809F100706010A03A000009F3704112233449F36020042950580000480009A032612299C01009F02060000000125005F2A02084082025C009F1A0208409F03060000000005009F3303E0F8C89F34034203009F3501229F1E0831323334353637388407A00000000310109F0902008C9F4104000001239F6E04207000005F340101"
+}
+
+priv fn build_valid_de55_nodes() -> Vec<TlvNode> {
+    [
+        TlvNode.primitive(TAG_APP_CRYPTOGRAM, must_hex("A1B2C3D4E5F60718")),
+        TlvNode.primitive(TAG_CID, must_hex("80")),
+        TlvNode.primitive(TAG_ATC, must_hex("0042")),
+        TlvNode.primitive(TAG_AIP, must_hex("5C00")),
+        TlvNode.primitive(TAG_TVR, must_hex("8000048000")),
+        TlvNode.primitive(TAG_AMOUNT_AUTHORIZED, must_hex("000000012500")),
+        TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("0840")),
+        TlvNode.primitive(TAG_UNPREDICTABLE_NUMBER, must_hex("11223344")),
+        TlvNode.primitive(TAG_TXN_DATE, must_hex("261229")),
+    ]
+}
+
+// =============================================================================
+// 1. Realistic EMV DE55 ARQC & Nested Constructed Template Vectors
+// =============================================================================
+
+test "realistic de55 arqc hex roundtrip and typed summary extraction" {
+    let hex: str = sample_de55_arqc_hex()
+    let nodes: Vec<TlvNode> = parse_hex(hex)?
+    assert nodes.len() == 22
+    assert encode_hex(nodes)? == hex
+
+    let summary: De55Summary = extract_de55_summary(nodes)?
+    assert summary.cryptogram == [0xA1u8, 0xB2u8, 0xC3u8, 0xD4u8, 0xE5u8, 0xF6u8, 0x07u8, 0x18u8]
+    assert summary.cid == 0x80u8
+    assert summary.cryptogram_type == CryptogramType.Arqc
+    assert summary.atc == 0x0042u16
+    assert summary.aip == [0x5Cu8, 0x00u8]
+    assert summary.tvr == [0x80u8, 0x00u8, 0x04u8, 0x80u8, 0x00u8]
+    assert summary.amount_authorized == 12_500u64
+    assert summary.currency_code == 840u16
+    assert summary.unpredictable_number == [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    assert summary.txn_date == EmvDate { year_2d: 26u8, month: 12u8, day: 29u8 }
+    assert summary.txn_type == .Some(0u8)
+    assert summary.terminal_country_code == .Some(840u16)
+    assert summary.amount_other == .Some(500u64)
+
+    // Verify template-77-wrapped DE55 also extracts cleanly
+    let wrapped: TlvNode = TlvNode.constructed(TAG_RESPONSE_MSG_TEMPLATE_2, nodes)
+    let wrapped_hex: str = encode_tlv_hex(wrapped)?
+    let parsed_wrapped: TlvNode = parse_tlv_hex(wrapped_hex)?
+    assert parsed_wrapped == wrapped
+    let wrapped_summary: De55Summary = extract_de55_summary([parsed_wrapped])?
+    assert wrapped_summary == summary
+}
+
+test "constructed fci 6f/a5/bf0c and read record 70 nested templates" {
+    // 6F { 84=A0000000031010, A5 { 50="VISA", BF0C { 4F=A0000000031010, 9F6E=20700000 } } }
+    let fci: TlvNode = TlvNode.constructed(TAG_FCI_TEMPLATE, [
+        TlvNode.primitive(TAG_DF_NAME, must_hex("A0000000031010")),
+        TlvNode.constructed(TAG_FCI_PROPRIETARY, [
+            TlvNode.primitive(TAG_APP_LABEL, b"VISA"),
+            TlvNode.constructed(TAG_FCI_ISSUER_DISCRETIONARY, [
+                TlvNode.primitive(TAG_AID, must_hex("A0000000031010")),
+                TlvNode.primitive(TAG_FORM_FACTOR, must_hex("20700000")),
+            ]),
+        ]),
+    ])
+    assert fci.tag() == TAG_FCI_TEMPLATE
+    assert fci.is_constructed()
+    let expected_hex: str = "6F248407A0000000031010A519500456495341BF0C104F07A00000000310109F6E0420700000"
+    assert encode_tlv_hex(fci)? == expected_hex
+    let decoded: TlvNode = parse_tlv_hex(expected_hex)?
+    assert decoded == fci
+
+    // find_tag at top-level, depth 1, depth 2, depth 3, and missing
+    let found_fci: Option<TlvNode> = find_tag([decoded.clone()], TAG_FCI_TEMPLATE)
+    assert found_fci == .Some(decoded.clone())
+    let found_df: Option<TlvNode> = find_tag([decoded.clone()], TAG_DF_NAME)
+    assert found_df == .Some(TlvNode.primitive(TAG_DF_NAME, must_hex("A0000000031010")))
+    let found_label: Option<TlvNode> = find_tag([decoded.clone()], TAG_APP_LABEL)
+    assert found_label == .Some(TlvNode.primitive(TAG_APP_LABEL, b"VISA"))
+    let found_ffi: Option<TlvNode> = find_tag([decoded.clone()], TAG_FORM_FACTOR)
+    assert found_ffi == .Some(TlvNode.primitive(TAG_FORM_FACTOR, must_hex("20700000")))
+    assert find_tag([decoded.clone()], TAG_TVR) == .None
+
+    // Empty constructed template 77 00
+    let empty_tpl: TlvNode = TlvNode.constructed(TAG_RESPONSE_MSG_TEMPLATE_2, [])
+    assert encode_tlv(empty_tpl)? == must_hex("7700")
+    assert parse_tlv(must_hex("7700"))? == empty_tpl
+}
+
+// =============================================================================
+// 2. Strict BER-TLV Tag, Length, Canonicality & Form Validation
+// =============================================================================
+
+test "strict ber-tlv tag encoding, decoding, and canonicality rejections" {
+    // Leading byte & constructed bit helpers (including 0xFF and 0xFFFF boundaries)
+    assert tag_leading_byte(0x4Fu32) == 0x4Fu8
+    assert tag_leading_byte(0xFFu32) == 0xFFu8
+    assert tag_leading_byte(0x0100u32) == 0x01u8
+    assert tag_leading_byte(0x9F26u32) == 0x9Fu8
+    assert tag_leading_byte(0xFFFFu32) == 0xFFu8
+    assert tag_leading_byte(0xDF8129u32) == 0xDFu8
+    assert !is_constructed_tag(0x4Fu32)
+    assert !is_constructed_tag(0x9F26u32)
+    assert !is_constructed_tag(0xDF8129u32)
+    assert is_constructed_tag(0x6Fu32)
+    assert is_constructed_tag(0x70u32)
+    assert is_constructed_tag(0x77u32)
+    assert is_constructed_tag(0xA5u32)
+    assert is_constructed_tag(0xBF0Cu32)
+    assert is_constructed_tag(0xFFu32) // 0x20 bit is set on 0xFF
+
+    // Valid 1-byte, 2-byte (including boundary 0x5F1F = 31 and EMV 9F02/BF0C/DF01), and 3-byte tags
+    assert encode_tag(0x01u32)? == must_hex("01")
+    assert encode_tag(0x4Fu32)? == must_hex("4F")
+    assert encode_tag(0xFEu32)? == must_hex("FE")
+    assert encode_tag(0x5F1Fu32)? == must_hex("5F1F")
+    assert encode_tag(0x5F2Au32)? == must_hex("5F2A")
+    assert encode_tag(0x9F02u32)? == must_hex("9F02")
+    assert encode_tag(0x9F7Fu32)? == must_hex("9F7F")
+    assert encode_tag(0xBF0Cu32)? == must_hex("BF0C")
+    assert encode_tag(0xDF01u32)? == must_hex("DF01")
+    assert encode_tag(0x9F8101u32)? == must_hex("9F8101")
+    assert encode_tag(0xDF8129u32)? == must_hex("DF8129")
+    assert encode_tag(0x5F8100u32)? == must_hex("5F8100")
+
+    // Tag hex formatting (including 0xFF and 0xFFFF boundaries)
+    assert tag_to_hex(0x01u32) == "01"
+    assert tag_to_hex(0x4Fu32) == "4F"
+    assert tag_to_hex(0xFFu32) == "FF"
+    assert tag_to_hex(0x9F26u32) == "9F26"
+    assert tag_to_hex(0xFFFFu32) == "FFFF"
+    assert tag_to_hex(0xDF8129u32) == "DF8129"
+
+    // 3-byte tag full TLV roundtrip (primitive DF8129 and constructed FF/BF8101)
+    let t3_prim: TlvNode = TlvNode.primitive(0xDF8129u32, must_hex("010203"))
+    assert !t3_prim.is_constructed()
+    assert t3_prim.tag() == 0xDF8129u32
+    let t3_enc: Vec<u8> = encode_tlv(t3_prim)?
+    assert t3_enc == must_hex("DF812903010203")
+    assert parse_tlv(t3_enc)? == t3_prim
+
+    let t3_cons: TlvNode = TlvNode.constructed(0xBF8101u32, [TlvNode.primitive(0x4Fu32, b"\xAA")])
+    let t3c_enc: Vec<u8> = encode_tlv(t3_cons)?
+    assert t3c_enc == must_hex("BF8101034F01AA")
+    assert parse_tlv(t3c_enc)? == t3_cons
+
+    // Strict ASN.1 mode rejects 9F02 and BF0C (< 31), accepts 9F1F (= 31) and 5F1F (= 31)
+    let strict: ParseLimits = ParseLimits.strict_asn1()
+    assert (try encode_tag_with_limits(0x9F02u32, strict)) == .Err(Error.NonCanonicalTag)
+    assert (try encode_tag_with_limits(0xBF0Cu32, strict)) == .Err(Error.NonCanonicalTag)
+    assert encode_tag_with_limits(0x9F1Fu32, strict)? == must_hex("9F1F")
+    assert (try parse_tlv_with_limits(must_hex("9F020100"), strict)) == .Err(Error.NonCanonicalTag)
+    assert (try parse_tlv_with_limits(must_hex("BF0C00"), strict)) == .Err(Error.NonCanonicalTag)
+    assert parse_tlv_with_limits(must_hex("9F1F01AA"), strict)? == TlvNode.primitive(0x9F1Fu32, b"\xAA")
+
+    // Invalid / non-canonical / >3-byte / truncated tags on decode
+    assert (try parse_tlv(must_hex("0000"))) == .Err(Error.InvalidTag)
+    assert (try parse_tlv(must_hex("FF0100"))) == .Err(Error.InvalidTag)
+    assert (try parse_tlv(must_hex("1F"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("9F"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("9F0001AA"))) == .Err(Error.NonCanonicalTag)
+    assert (try parse_tlv(must_hex("1F1E01AA"))) == .Err(Error.NonCanonicalTag)
+    assert (try parse_tlv(must_hex("5F1E01AA"))) == .Err(Error.NonCanonicalTag)
+    assert (try parse_tlv(must_hex("5F0201AA"))) == .Err(Error.NonCanonicalTag)
+    assert parse_tlv(must_hex("5F1F01AA"))? == TlvNode.primitive(0x5F1Fu32, b"\xAA")
+    assert (try parse_tlv(must_hex("9F800201AA"))) == .Err(Error.NonCanonicalTag)
+    assert (try parse_tlv(must_hex("5F802001AA"))) == .Err(Error.NonCanonicalTag)
+    assert (try parse_tlv(must_hex("9F81"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("9F81810101AA"))) == .Err(Error.TagTooLong)
+    assert (try parse_tlv(must_hex("DF81800100"))) == .Err(Error.TagTooLong)
+
+    // Invalid tags & form mismatches on encode
+    assert (try encode_tag(0u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x0100_0000u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0xFFu32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x1Fu32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x9Fu32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0xFF20u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x8220u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x9F80u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x9F00u32)) == .Err(Error.NonCanonicalTag)
+    assert (try encode_tag(0x5F1Eu32)) == .Err(Error.NonCanonicalTag)
+    assert (try encode_tag(0x1F05u32)) == .Err(Error.NonCanonicalTag)
+    assert (try encode_tag(0xFF8101u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x828101u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x9F0101u32)) == .Err(Error.InvalidTag)
+    assert (try encode_tag(0x9F8001u32)) == .Err(Error.NonCanonicalTag)
+    assert (try encode_tag(0x9F8181u32)) == .Err(Error.TagTooLong)
+
+    // TagFormMismatch: constructed tag in Primitive, primitive tag in Constructed
+    assert (try encode_tlv(TlvNode.primitive(TAG_FCI_TEMPLATE, b"\x01"))) == .Err(Error.TagFormMismatch)
+    assert (try encode_tlv(TlvNode.constructed(TAG_AID, []))) == .Err(Error.TagFormMismatch)
+}
+
+test "strict ber-tlv length encoding, decoding, and canonicality rejections" {
+    // encode_length boundaries
+    assert encode_length(0)? == must_hex("00")
+    assert encode_length(1)? == must_hex("01")
+    assert encode_length(127)? == must_hex("7F")
+    assert encode_length(128)? == must_hex("8180")
+    assert encode_length(255)? == must_hex("81FF")
+    assert encode_length(256)? == must_hex("820100")
+    assert encode_length(65_535)? == must_hex("82FFFF")
+    assert encode_length(65_536)? == must_hex("83010000")
+    assert encode_length(16_777_215)? == must_hex("83FFFFFF")
+    assert encode_length(16_777_216)? == must_hex("8401000000")
+    assert encode_length(0xFFFF_FFFFu64)? == must_hex("84FFFFFFFF")
+    assert (try encode_length(0x1_0000_0000u64)) == .Err(Error.ValueTooLarge)
+
+    // Roundtrip payloads at exact short/1-byte/2-byte length boundaries (127, 128, 255, 256)
+    let sizes: [u64; 4] = [127, 128, 255, 256]
+    for sz in sizes {
+        let payload: Vec<u8> = Vec.with_capacity<u8>(sz)
+        for i in 0..sz { payload.push((i & 0xFF).to_u8()) }
+        let node: TlvNode = TlvNode.Primitive(TAG_ISSUER_APP_DATA, move payload)
+        let enc: Vec<u8> = encode_tlv(node)?
+        if sz == 127 {
+            assert enc[2] == 0x7Fu8 && enc.len() == 130
+        } else if sz == 128 {
+            assert enc[2] == 0x81u8 && enc[3] == 0x80u8 && enc.len() == 132
+        } else if sz == 255 {
+            assert enc[2] == 0x81u8 && enc[3] == 0xFFu8 && enc.len() == 259
+        } else {
+            assert enc[2] == 0x82u8 && enc[3] == 0x01u8 && enc[4] == 0x00u8 && enc.len() == 261
+        }
+        assert parse_tlv(enc)? == node
+    }
+
+    // Indefinite length, >4 length bytes, non-minimal long lengths, leading-zero lengths, EOF
+    assert (try parse_tlv(must_hex("77800000"))) == .Err(Error.IndefiniteLength)
+    assert (try parse_tlv(must_hex("95850100000000"))) == .Err(Error.InvalidLength)
+    assert (try parse_tlv(must_hex("95FF01"))) == .Err(Error.InvalidLength)
+    assert (try parse_tlv(must_hex("958100"))) == .Err(Error.NonCanonicalLength)
+    assert (try parse_tlv(must_hex("9581050102030405"))) == .Err(Error.NonCanonicalLength)
+    assert (try parse_tlv(must_hex("95817F"))) == .Err(Error.NonCanonicalLength)
+    assert (try parse_tlv(must_hex("95820080"))) == .Err(Error.NonCanonicalLength)
+    assert (try parse_tlv(must_hex("9583000100"))) == .Err(Error.NonCanonicalLength)
+    assert (try parse_tlv(must_hex("958400010000"))) == .Err(Error.NonCanonicalLength)
+    assert (try parse_tlv(must_hex("95"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("9581"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("958201"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("9584010203"))) == .Err(Error.UnexpectedEof)
+    assert (try parse_tlv(must_hex("950501020304"))) == .Err(Error.UnexpectedEof)
+    // 4-byte valid canonical length (16 MiB) rejected cleanly by max_value_len before reading payload
+    assert (try parse_tlv(must_hex("958401000000"))) == .Err(Error.ValueTooLarge)
+    // 3-byte valid canonical length (65537 > MAX_VALUE_LEN 65536) rejected cleanly
+    assert (try parse_tlv(must_hex("9583010001"))) == .Err(Error.ValueTooLarge)
+
+    // Empty inputs, trailing bytes, invalid hex
+    assert (try parse_tlv(b"")) == .Err(Error.EmptyInput)
+    assert (try parse_tlvs(b"")) == .Err(Error.EmptyInput)
+    assert (try encode_tlvs([])) == .Err(Error.EmptyInput)
+    assert (try parse_tlv(must_hex("9501AA4F01BB"))) == .Err(Error.TrailingBytes)
+    assert (try parse_hex("9F260")) == .Err(Error.InvalidHex)
+    assert (try parse_hex("ZZZZ")) == .Err(Error.InvalidHex)
+    assert (try parse_tlv_hex("GG")) == .Err(Error.InvalidHex)
+    // Truncated second node inside a constructed template
+    assert (try parse_tlv(must_hex("77044F01AA95"))) == .Err(Error.UnexpectedEof)
+    // Child overruns parent template boundary
+    assert (try parse_tlv(must_hex("77034F05AABBCCDDEE"))) == .Err(Error.UnexpectedEof)
+}
+
+test "anti-dos parse and encode limits: depth bomb, node cap, value len, total bytes" {
+    // 1. Depth limit boundary: max_depth = 3 -> 3 constructed wrappers OK, 4 wrappers FAIL
+    let lim_depth: ParseLimits = ParseLimits {
+        max_depth: 3,
+        max_nodes: 64,
+        max_value_len: 1024,
+        max_total_bytes: 1024,
+        strict_asn1_tags: false,
+    }
+    let leaf: TlvNode = TlvNode.primitive(TAG_AID, b"\x01")
+    let d1: TlvNode = TlvNode.constructed(0x77u32, [leaf])
+    let d2: TlvNode = TlvNode.constructed(0x77u32, [d1])
+    let d3: TlvNode = TlvNode.constructed(0x77u32, [d2])
+    let d4: TlvNode = TlvNode.constructed(0x77u32, [d3.clone()])
+
+    let enc_d3: Vec<u8> = encode_tlv_with_limits(d3, lim_depth)?
+    assert parse_tlv_with_limits(enc_d3, lim_depth)? == d3
+    assert (try encode_tlv_with_limits(d4, lim_depth)) == .Err(Error.MaxDepthExceeded)
+    // Encode d4 with higher limit, then verify parser rejects it under lim_depth
+    let enc_d4: Vec<u8> = encode_tlv(d4)?
+    assert (try parse_tlv_with_limits(enc_d4, lim_depth)) == .Err(Error.MaxDepthExceeded)
+
+    // Default MAX_DEPTH = 8 boundary: 8 wrappers OK, 9 wrappers rejected
+    let cur: TlvNode = TlvNode.primitive(TAG_AID, b"\x42")
+    for _ in 0..MAX_DEPTH {
+        cur = TlvNode.constructed(0x77u32, [cur])
+    }
+    let enc_d8: Vec<u8> = encode_tlv(cur)?
+    assert parse_tlv(enc_d8)? == cur
+    let d9: TlvNode = TlvNode.constructed(0x77u32, [cur])
+    assert (try encode_tlv(d9)) == .Err(Error.MaxDepthExceeded)
+    let high_depth: ParseLimits = ParseLimits {
+        max_depth: 12,
+        max_nodes: 64,
+        max_value_len: 1024,
+        max_total_bytes: 1024,
+        strict_asn1_tags: false,
+    }
+    let enc_d9: Vec<u8> = encode_tlv_with_limits(d9, high_depth)?
+    assert (try parse_tlv(enc_d9)) == .Err(Error.MaxDepthExceeded)
+
+    // 2. Node limit boundary: max_nodes = 3 -> 3 nodes OK, 4 nodes FAIL
+    let lim_nodes: ParseLimits = ParseLimits {
+        max_depth: 8,
+        max_nodes: 3,
+        max_value_len: 1024,
+        max_total_bytes: 1024,
+        strict_asn1_tags: false,
+    }
+    let three: Vec<TlvNode> = [
+        TlvNode.primitive(0x4Fu32, b"\x01"),
+        TlvNode.primitive(0x50u32, b"\x02"),
+        TlvNode.primitive(0x82u32, b"\x03"),
+    ]
+    let enc3: Vec<u8> = encode_tlvs_with_limits(three, lim_nodes)?
+    assert parse_tlvs_with_limits(enc3, lim_nodes)? == three
+    let four: Vec<TlvNode> = [
+        TlvNode.primitive(0x4Fu32, b"\x01"),
+        TlvNode.primitive(0x50u32, b"\x02"),
+        TlvNode.primitive(0x82u32, b"\x03"),
+        TlvNode.primitive(0x95u32, b"\x04"),
+    ]
+    assert (try encode_tlvs_with_limits(four, lim_nodes)) == .Err(Error.MaxNodesExceeded)
+    let enc4: Vec<u8> = encode_tlvs(four)?
+    assert (try parse_tlvs_with_limits(enc4, lim_nodes)) == .Err(Error.MaxNodesExceeded)
+
+    // 3. Value length limit boundary (both primitive short/long and constructed payload)
+    let lim_val: ParseLimits = ParseLimits {
+        max_depth: 8,
+        max_nodes: 64,
+        max_value_len: 4,
+        max_total_bytes: 64,
+        strict_asn1_tags: false,
+    }
+    let v4: TlvNode = TlvNode.primitive(0x4Fu32, b"\x01\x02\x03\x04")
+    let enc_v4: Vec<u8> = encode_tlv_with_limits(v4, lim_val)?
+    assert parse_tlv_with_limits(enc_v4, lim_val)? == v4
+    let v5: TlvNode = TlvNode.primitive(0x4Fu32, b"\x01\x02\x03\x04\x05")
+    assert (try encode_tlv_with_limits(v5, lim_val)) == .Err(Error.ValueTooLarge)
+    let enc_v5: Vec<u8> = encode_tlv(v5)?
+    assert (try parse_tlv_with_limits(enc_v5, lim_val)) == .Err(Error.ValueTooLarge)
+
+    // Constructed payload at exact max_value_len (4 bytes) OK; exceeding (5 bytes) fails
+    let c_exact: TlvNode = TlvNode.constructed(0x77u32, [
+        TlvNode.primitive(0x4Fu32, b"\x01\x02"),
+    ])
+    let enc_c_exact: Vec<u8> = encode_tlv_with_limits(c_exact, lim_val)?
+    assert parse_tlv_with_limits(enc_c_exact, lim_val)? == c_exact
+    let c_big: TlvNode = TlvNode.constructed(0x77u32, [
+        TlvNode.primitive(0x4Fu32, b"\x01\x02\x03"),
+    ])
+    // child encodes to 5 bytes > max_value_len 4
+    assert (try encode_tlv_with_limits(c_big, lim_val)) == .Err(Error.ValueTooLarge)
+
+    // Long-form length exact max_value_len boundary (128 OK, 129 fails)
+    let lim_long: ParseLimits = ParseLimits {
+        max_depth: 8,
+        max_nodes: 64,
+        max_value_len: 128,
+        max_total_bytes: 256,
+        strict_asn1_tags: false,
+    }
+    let b128: Vec<u8> = Vec.with_capacity<u8>(128)
+    for _ in 0..128 { b128.push(0xAAu8) }
+    let n128: TlvNode = TlvNode.Primitive(0x4Fu32, move b128)
+    let enc128: Vec<u8> = encode_tlv_with_limits(n128, lim_long)?
+    assert parse_tlv_with_limits(enc128, lim_long)? == n128
+    let b129: Vec<u8> = Vec.with_capacity<u8>(129)
+    for _ in 0..129 { b129.push(0xAAu8) }
+    let enc129: Vec<u8> = encode_tlv(TlvNode.Primitive(0x4Fu32, move b129))?
+    assert (try parse_tlv_with_limits(enc129, lim_long)) == .Err(Error.ValueTooLarge)
+
+    // 4. Total bytes limit boundary (on both parse and encode, primitive and constructed)
+    let lim_total: ParseLimits = ParseLimits {
+        max_depth: 8,
+        max_nodes: 64,
+        max_value_len: 64,
+        max_total_bytes: 6,
+        strict_asn1_tags: false,
+    }
+    // 4F 04 01020304 -> exactly 6 bytes
+    let ok6: TlvNode = TlvNode.primitive(0x4Fu32, b"\x01\x02\x03\x04")
+    let enc_ok6: Vec<u8> = encode_tlv_with_limits(ok6, lim_total)?
+    assert enc_ok6.len() == 6
+    assert parse_tlv_with_limits(enc_ok6, lim_total)? == ok6
+    assert parse_tlvs_with_limits(enc_ok6, lim_total)? == [ok6.clone()]
+    // 4F 05 0102030405 -> 7 bytes > 6
+    let bad7: TlvNode = TlvNode.primitive(0x4Fu32, b"\x01\x02\x03\x04\x05")
+    assert (try encode_tlv_with_limits(bad7, lim_total)) == .Err(Error.InputTooLarge)
+    let enc_bad7: Vec<u8> = encode_tlv(bad7)?
+    assert (try parse_tlv_with_limits(enc_bad7, lim_total)) == .Err(Error.InputTooLarge)
+    assert (try parse_tlvs_with_limits(enc_bad7, lim_total)) == .Err(Error.InputTooLarge)
+    // Header alone overflows total budget when second node is added
+    let two_nodes: Vec<TlvNode> = [
+        TlvNode.primitive(0x4Fu32, b"\x01\x02\x03"),
+        TlvNode.primitive(0x50u32, b""),
+    ]
+    assert (try encode_tlvs_with_limits(two_nodes, lim_total)) == .Err(Error.InputTooLarge)
+    // Constructed total budget overflow
+    let cons7: TlvNode = TlvNode.constructed(0x77u32, [TlvNode.primitive(0x4Fu32, b"\x01\x02\x03")])
+    assert (try encode_tlv_with_limits(cons7, lim_total)) == .Err(Error.InputTooLarge)
+    // Constructed header overflow when preceding node leaves only 1 byte
+    let cons_hdr_overflow: Vec<TlvNode> = [
+        TlvNode.primitive(0x4Fu32, b"\x01\x02\x03"),
+        TlvNode.constructed(0x77u32, []),
+    ]
+    assert (try encode_tlvs_with_limits(cons_hdr_overflow, lim_total)) == .Err(Error.InputTooLarge)
+}
+
+// =============================================================================
+// 3. EMV Tag Registry, Strict BCD, Dates, Track 2 & DE55 Validation Matrix
+// =============================================================================
+
+test "emv tag registry covers all core de55 and template tags accurately" {
+    let all_tags: [u32; 36] = [
+        TAG_AID, TAG_APP_LABEL, TAG_TRACK1_DATA, TAG_TRACK2_EQUIV, TAG_PAN,
+        TAG_CARDHOLDER_NAME, TAG_APP_EXPIRY_DATE, TAG_TXN_CURRENCY_CODE, TAG_PAN_SEQ_NUM,
+        TAG_FCI_TEMPLATE, TAG_READ_RECORD_TEMPLATE, TAG_RESPONSE_MSG_TEMPLATE_2,
+        TAG_AIP, TAG_DF_NAME, TAG_TVR, TAG_TXN_DATE, TAG_TXN_TYPE,
+        TAG_AMOUNT_AUTHORIZED, TAG_AMOUNT_OTHER, TAG_APP_VERSION, TAG_ISSUER_APP_DATA,
+        TAG_TERMINAL_COUNTRY_CODE, TAG_IFD_SERIAL, TAG_TRACK1_DISCRETIONARY,
+        TAG_TRACK2_DISCRETIONARY, TAG_APP_CRYPTOGRAM, TAG_CID, TAG_TERMINAL_CAPABILITIES,
+        TAG_CVM_RESULTS, TAG_TERMINAL_TYPE, TAG_ATC, TAG_UNPREDICTABLE_NUMBER,
+        TAG_TXN_SEQ_COUNTER, TAG_FORM_FACTOR, TAG_FCI_PROPRIETARY, TAG_FCI_ISSUER_DISCRETIONARY,
+    ]
+    for tag in all_tags {
+        let info_opt: Option<EmvTagInfo> = lookup_tag(tag)
+        assert info_opt is .Some(_)
+        if info_opt is .Some(info) {
+            assert info.tag == tag
+            assert info.name.len() != 0
+            assert info.constructed == is_constructed_tag(tag)
+            assert info.sensitivity == tag_sensitivity(tag)
+            if info.constructed {
+                assert info.format == TagFormat.Template
+            } else {
+                assert info.format != TagFormat.Template
+            }
+        }
+    }
+    assert lookup_tag(0xDF77u32) == .None
+    assert tag_sensitivity(TAG_PAN) == TagSensitivity.MaskedPan
+    assert tag_sensitivity(TAG_TRACK2_EQUIV) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_CARDHOLDER_NAME) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_TRACK1_DISCRETIONARY) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_TRACK1_DATA) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_TRACK2_DISCRETIONARY) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_APP_CRYPTOGRAM) == TagSensitivity.Public
+}
+
+test "strict bcd, dates, compressed numeric, and track2 validation" {
+    // decode_bcd_u64 boundaries
+    assert decode_bcd_u64(must_hex("00"))? == 0u64
+    assert decode_bcd_u64(must_hex("99"))? == 99u64
+    assert decode_bcd_u64(must_hex("000000012500"))? == 12_500u64
+    assert decode_bcd_u64(must_hex("999999999999999999"))? == 999_999_999_999_999_999u64
+    assert (try decode_bcd_u64(b"")) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_u64(must_hex("01020304050607080910"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_u64(must_hex("A0"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_u64(must_hex("0A"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_u64(must_hex("F0"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_u64(must_hex("0F"))) == .Err(Error.InvalidBcd)
+
+    // decode_bcd_date boundaries (leap years, year 99 hi-nibble=9, 30/31-day months, invalid)
+    assert decode_bcd_date(must_hex("990101"))? == EmvDate { year_2d: 99u8, month: 1u8, day: 1u8 }
+    assert decode_bcd_date(must_hex("240229"))? == EmvDate { year_2d: 24u8, month: 2u8, day: 29u8 }
+    assert decode_bcd_date(must_hex("000229"))? == EmvDate { year_2d: 0u8, month: 2u8, day: 29u8 }
+    assert decode_bcd_date(must_hex("250228"))? == EmvDate { year_2d: 25u8, month: 2u8, day: 28u8 }
+    assert decode_bcd_date(must_hex("260430"))? == EmvDate { year_2d: 26u8, month: 4u8, day: 30u8 }
+    assert decode_bcd_date(must_hex("260630"))? == EmvDate { year_2d: 26u8, month: 6u8, day: 30u8 }
+    assert decode_bcd_date(must_hex("260930"))? == EmvDate { year_2d: 26u8, month: 9u8, day: 30u8 }
+    assert decode_bcd_date(must_hex("261130"))? == EmvDate { year_2d: 26u8, month: 11u8, day: 30u8 }
+    assert decode_bcd_date(must_hex("260131"))? == EmvDate { year_2d: 26u8, month: 1u8, day: 31u8 }
+    assert decode_bcd_date(must_hex("261231"))? == EmvDate { year_2d: 26u8, month: 12u8, day: 31u8 }
+
+    assert (try decode_bcd_date(must_hex("2612"))) == .Err(Error.InvalidFieldLength)
+    assert (try decode_bcd_date(must_hex("26122900"))) == .Err(Error.InvalidFieldLength)
+    assert (try decode_bcd_date(must_hex("2A1229"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_date(must_hex("260F29"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_date(must_hex("2612A9"))) == .Err(Error.InvalidBcd)
+    assert (try decode_bcd_date(must_hex("260015"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("261315"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("260100"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("260132"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("260431"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("260631"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("260931"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("261131"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("250229"))) == .Err(Error.InvalidDate)
+    assert (try decode_bcd_date(must_hex("240230"))) == .Err(Error.InvalidDate)
+
+    // decode_compressed_numeric (PAN 5A, including digit 9 in both nibbles)
+    assert decode_compressed_numeric(must_hex("99"))? == "99"
+    assert decode_compressed_numeric(must_hex("4111112233441111"))? == "4111112233441111"
+    assert decode_compressed_numeric(must_hex("378282246310005F"))? == "378282246310005"
+    assert decode_compressed_numeric(must_hex("411111FFFF"))? == "411111"
+    assert (try decode_compressed_numeric(b"")) == .Err(Error.InvalidBcd)
+    assert (try decode_compressed_numeric(must_hex("FFFF"))) == .Err(Error.InvalidBcd)
+    assert (try decode_compressed_numeric(must_hex("4A11"))) == .Err(Error.InvalidBcd)
+    assert (try decode_compressed_numeric(must_hex("A411"))) == .Err(Error.InvalidBcd)
+    assert (try decode_compressed_numeric(must_hex("41F1"))) == .Err(Error.InvalidBcd)
+    assert (try decode_compressed_numeric(must_hex("411F12"))) == .Err(Error.InvalidBcd)
+
+    // is_valid_track2_equiv (Tag 57)
+    assert is_valid_track2_equiv(must_hex("4111112233441111D2912201123456789F"))
+    assert is_valid_track2_equiv(must_hex("4111112233441111D29122011234"))
+    assert !is_valid_track2_equiv(b"")
+    assert !is_valid_track2_equiv(must_hex("4111112233441111"))       // missing 0xD
+    assert !is_valid_track2_equiv(must_hex("D2912201"))               // empty PAN before 0xD
+    assert !is_valid_track2_equiv(must_hex("411111D2912D201F"))       // duplicate 0xD
+    assert !is_valid_track2_equiv(must_hex("411111DF"))               // nothing after 0xD
+    assert !is_valid_track2_equiv(must_hex("411111D2912F12"))         // digit after 0xF pad
+    assert !is_valid_track2_equiv(must_hex("411111D2912A"))           // invalid nibble 0xA
+    assert !is_valid_track2_equiv(must_hex("411111E29120"))           // invalid nibble 0xE
+}
+
+test "de55 cryptogram types, missing mandatory tags, duplicates, and field validation" {
+    // Cryptogram types (CID bits 8-7)
+    assert decode_cryptogram_type(0x00u8)? == CryptogramType.Aac
+    assert decode_cryptogram_type(0x3Fu8)? == CryptogramType.Aac
+    assert decode_cryptogram_type(0x40u8)? == CryptogramType.Tc
+    assert decode_cryptogram_type(0x7Fu8)? == CryptogramType.Tc
+    assert decode_cryptogram_type(0x80u8)? == CryptogramType.Arqc
+    assert decode_cryptogram_type(0xBFu8)? == CryptogramType.Arqc
+    assert (try decode_cryptogram_type(0xC0u8)) == .Err(Error.InvalidFieldValue)
+    assert (try decode_cryptogram_type(0xFFu8)) == .Err(Error.InvalidFieldValue)
+
+    // Baseline valid DE55 (optional fields are None)
+    let base: Vec<TlvNode> = build_valid_de55_nodes()
+    let base_sum: De55Summary = extract_de55_summary(base)?
+    assert base_sum.txn_type == .None
+    assert base_sum.terminal_country_code == .None
+    assert base_sum.amount_other == .None
+
+    // Dropping ANY ONE of the 9 mandatory tags fails with MissingMandatoryTag
+    for skip in 0..9 {
+        let subset: Vec<TlvNode> = Vec.new<TlvNode>()
+        for i in 0..9 {
+            if i != skip {
+                subset.push(base[i].clone())
+            }
+        }
+        assert (try extract_de55_summary(subset)) == .Err(Error.MissingMandatoryTag)
+    }
+
+    // Duplicating ANY of the 9 mandatory tags fails with DuplicateTag
+    for dup in 0..9 {
+        let with_dup: Vec<TlvNode> = base.clone()
+        with_dup.push(base[dup].clone())
+        assert (try extract_de55_summary(with_dup)) == .Err(Error.DuplicateTag)
+    }
+
+    // Duplicating ANY of the 3 optional tags (9C, 9F1A, 9F03) fails with DuplicateTag
+    let opt_tags: [TlvNode; 3] = [
+        TlvNode.primitive(TAG_TXN_TYPE, must_hex("00")),
+        TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("0840")),
+        TlvNode.primitive(TAG_AMOUNT_OTHER, must_hex("000000000100")),
+    ]
+    for opt in opt_tags {
+        let with_dup: Vec<TlvNode> = base.clone()
+        with_dup.push(opt.clone())
+        with_dup.push(opt.clone())
+        assert (try extract_de55_summary(with_dup)) == .Err(Error.DuplicateTag)
+    }
+
+    // Invalid lengths on every mandatory + optional field
+    let bad_len_overrides: [TlvNode; 12] = [
+        TlvNode.primitive(TAG_APP_CRYPTOGRAM, must_hex("A1B2C3D4E5F607")),
+        TlvNode.primitive(TAG_CID, must_hex("8000")),
+        TlvNode.primitive(TAG_ATC, must_hex("00")),
+        TlvNode.primitive(TAG_AIP, must_hex("5C")),
+        TlvNode.primitive(TAG_TVR, must_hex("80000480")),
+        TlvNode.primitive(TAG_AMOUNT_AUTHORIZED, must_hex("0000012500")),
+        TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("08")),
+        TlvNode.primitive(TAG_UNPREDICTABLE_NUMBER, must_hex("112233")),
+        TlvNode.primitive(TAG_TXN_DATE, must_hex("2612")),
+        TlvNode.primitive(TAG_TXN_TYPE, must_hex("0000")),
+        TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("08")),
+        TlvNode.primitive(TAG_AMOUNT_OTHER, must_hex("0000000100")),
+    ]
+    for ov in bad_len_overrides {
+        let mutated: Vec<TlvNode> = Vec.new<TlvNode>()
+        let replaced: bool = false
+        for n in base {
+            if n.tag() == ov.tag() {
+                mutated.push(ov.clone())
+                replaced = true
+            } else {
+                mutated.push(n.clone())
+            }
+        }
+        if !replaced {
+            mutated.push(ov.clone())
+        }
+        assert (try extract_de55_summary(mutated)) == .Err(Error.InvalidFieldLength)
+    }
+
+    // Currency code boundaries: 0001 and 0999 OK; 0000 and 1000 rejected; invalid BCD rejected
+    let c_min: Vec<TlvNode> = base.clone()
+    c_min[6] = TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("0001"))
+    assert extract_de55_summary(c_min)?.currency_code == 1u16
+    let c_max: Vec<TlvNode> = base.clone()
+    c_max[6] = TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("0999"))
+    assert extract_de55_summary(c_max)?.currency_code == 999u16
+    let c_zero: Vec<TlvNode> = base.clone()
+    c_zero[6] = TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("0000"))
+    assert (try extract_de55_summary(c_zero)) == .Err(Error.InvalidFieldValue)
+    let c_over: Vec<TlvNode> = base.clone()
+    c_over[6] = TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("1000"))
+    assert (try extract_de55_summary(c_over)) == .Err(Error.InvalidFieldValue)
+    let c_bcd: Vec<TlvNode> = base.clone()
+    c_bcd[6] = TlvNode.primitive(TAG_TXN_CURRENCY_CODE, must_hex("084F"))
+    assert (try extract_de55_summary(c_bcd)) == .Err(Error.InvalidBcd)
+
+    // Country code boundaries: 0001 and 0999 OK; 0000 and 1000 rejected; invalid BCD rejected
+    let cc_min: Vec<TlvNode> = base.clone()
+    cc_min.push(TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("0001")))
+    assert extract_de55_summary(cc_min)?.terminal_country_code == .Some(1u16)
+    let cc_max: Vec<TlvNode> = base.clone()
+    cc_max.push(TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("0999")))
+    assert extract_de55_summary(cc_max)?.terminal_country_code == .Some(999u16)
+    let cc_zero: Vec<TlvNode> = base.clone()
+    cc_zero.push(TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("0000")))
+    assert (try extract_de55_summary(cc_zero)) == .Err(Error.InvalidFieldValue)
+    let cc_over: Vec<TlvNode> = base.clone()
+    cc_over.push(TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("1000")))
+    assert (try extract_de55_summary(cc_over)) == .Err(Error.InvalidFieldValue)
+    let cc_bcd: Vec<TlvNode> = base.clone()
+    cc_bcd.push(TlvNode.primitive(TAG_TERMINAL_COUNTRY_CODE, must_hex("08AF")))
+    assert (try extract_de55_summary(cc_bcd)) == .Err(Error.InvalidBcd)
+
+    // Invalid BCD in 9F02, 9C, 9F03 and reserved CID 0xC0 in 9F27
+    let amt_bad: Vec<TlvNode> = base.clone()
+    amt_bad[5] = TlvNode.primitive(TAG_AMOUNT_AUTHORIZED, must_hex("00000001250A"))
+    assert (try extract_de55_summary(amt_bad)) == .Err(Error.InvalidBcd)
+
+    let tt_bad: Vec<TlvNode> = base.clone()
+    tt_bad.push(TlvNode.primitive(TAG_TXN_TYPE, must_hex("9F")))
+    assert (try extract_de55_summary(tt_bad)) == .Err(Error.InvalidBcd)
+
+    let ao_bad: Vec<TlvNode> = base.clone()
+    ao_bad.push(TlvNode.primitive(TAG_AMOUNT_OTHER, must_hex("00000000000F")))
+    assert (try extract_de55_summary(ao_bad)) == .Err(Error.InvalidBcd)
+
+    let cid_bad: Vec<TlvNode> = base.clone()
+    cid_bad[1] = TlvNode.primitive(TAG_CID, must_hex("C0"))
+    assert (try extract_de55_summary(cid_bad)) == .Err(Error.InvalidFieldValue)
+}
+
+// =============================================================================
+// 4. PCI-Safe Monotonic Redaction & Non-Leakage Proofs
+// =============================================================================
+
+test "pci monotonic sensitivity lattice and pan masking boundaries" {
+    // 3x3 sensitivity lattice join truth table
+    assert strictest_sensitivity(TagSensitivity.Public, TagSensitivity.Public) == TagSensitivity.Public
+    assert strictest_sensitivity(TagSensitivity.Public, TagSensitivity.MaskedPan) == TagSensitivity.MaskedPan
+    assert strictest_sensitivity(TagSensitivity.Public, TagSensitivity.Secret) == TagSensitivity.Secret
+    assert strictest_sensitivity(TagSensitivity.MaskedPan, TagSensitivity.Public) == TagSensitivity.MaskedPan
+    assert strictest_sensitivity(TagSensitivity.MaskedPan, TagSensitivity.MaskedPan) == TagSensitivity.MaskedPan
+    assert strictest_sensitivity(TagSensitivity.MaskedPan, TagSensitivity.Secret) == TagSensitivity.Secret
+    assert strictest_sensitivity(TagSensitivity.Secret, TagSensitivity.Public) == TagSensitivity.Secret
+    assert strictest_sensitivity(TagSensitivity.Secret, TagSensitivity.MaskedPan) == TagSensitivity.Secret
+    assert strictest_sensitivity(TagSensitivity.Secret, TagSensitivity.Secret) == TagSensitivity.Secret
+
+    // 16-digit PAN: keeps first 6 + last 4, zeroes middle nibbles
+    let pan16: Vec<u8> = must_hex("4111112233441111")
+    assert mask_pan_bcd_bytes(pan16) == must_hex("4111110000001111")
+    assert mask_pan_bcd_bytes(mask_pan_bcd_bytes(pan16)) == must_hex("4111110000001111")
+    assert mask_pan_tlv_value(pan16) == "411111******1111"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan16)) == "411111******1111"
+
+    // 15-digit odd PAN with trailing 0xF pad (Amex)
+    let pan15: Vec<u8> = must_hex("378282246310005F")
+    assert mask_pan_bcd_bytes(pan15) == must_hex("378282000000005F")
+    assert mask_pan_tlv_value(pan15) == "378282*****0005"
+
+    // 19-digit PAN with trailing 0xF pad
+    let pan19: Vec<u8> = must_hex("6221269876543211234F")
+    assert mask_pan_bcd_bytes(pan19) == must_hex("6221260000000001234F")
+    assert mask_pan_tlv_value(pan19) == "622126*********1234"
+
+    // Exact 11-digit boundary (11 > 10: keeps 6 + 1 masked + 4)
+    let pan11: Vec<u8> = must_hex("41111191234F")
+    assert mask_pan_bcd_bytes(pan11) == must_hex("41111101234F")
+    assert mask_pan_tlv_value(pan11) == "411111*1234"
+
+    // Exact 10-digit boundary (10 <= 10: fail-closed FULL redaction with 0xFF pad bytes!)
+    let pan10: Vec<u8> = must_hex("4111111234")
+    assert mask_pan_bcd_bytes(pan10) == must_hex("FFFFFFFFFF")
+    assert mask_pan_tlv_value(pan10) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan10)) == "[REDACTED_PAN]"
+
+    // Short (4-digit), empty, and malformed PANs: fail-closed!
+    assert mask_pan_bcd_bytes(must_hex("4111")) == must_hex("FFFF")
+    assert mask_pan_tlv_value(must_hex("4111")) == "[REDACTED_PAN]"
+    assert mask_pan_bcd_bytes(b"").is_empty()
+    assert mask_pan_tlv_value(b"") == "[REDACTED_PAN]"
+    assert mask_pan_bcd_bytes(must_hex("41111A2233441111")) == must_hex("FFFFFFFFFFFFFFFF")
+    assert mask_pan_tlv_value(must_hex("41111A2233441111")) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(must_hex("41111A2233441111"))) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(must_hex("A111112233441111")) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(must_hex("4111112233441F22")) == "[REDACTED_PAN]"
+    assert mask_pan_bcd_bytes(must_hex("411111F233441111")) == must_hex("FFFFFFFFFFFFFFFF")
+    assert mask_pan_tlv_value(must_hex("411111F233441111")) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(must_hex("FFFFFFFFFFFFFFFF")) == "[REDACTED_PAN]"
+    // Trailing 0xFF padding byte after 16-digit PAN preserves 0xF pads cleanly
+    let pan16_ff: Vec<u8> = must_hex("4111112233441111FF")
+    assert mask_pan_bcd_bytes(pan16_ff) == must_hex("4111110000001111FF")
+    assert mask_pan_tlv_value(pan16_ff) == "411111******1111"
+}
+
+test "recursive pci redaction across top-level and nested 70/77/6f templates never leaks secrets" {
+    let raw_pan: Vec<u8> = must_hex("4111119876541111")
+    let raw_track2: Vec<u8> = must_hex("4111119876541111D2912201887766554F")
+    let raw_name: Vec<u8> = must_hex("4459452F4A41434B") // "DYE/JACK"
+    let raw_t1_disc: Vec<u8> = b"SECRET_CVV_999"
+    let raw_t1_data: Vec<u8> = b"B4111119876541111^DYE/JACK^2912201"
+    let raw_t2_disc: Vec<u8> = must_hex("887766554433")
+
+    let tree: Vec<TlvNode> = [
+        TlvNode.primitive(TAG_APP_CRYPTOGRAM, must_hex("A1B2C3D4E5F60718")),
+        TlvNode.primitive(TAG_PAN, raw_pan),
+        TlvNode.constructed(TAG_READ_RECORD_TEMPLATE, [
+            TlvNode.primitive(TAG_TRACK2_EQUIV, raw_track2),
+            TlvNode.primitive(TAG_CARDHOLDER_NAME, raw_name),
+            TlvNode.primitive(TAG_TRACK1_DISCRETIONARY, raw_t1_disc),
+            TlvNode.constructed(TAG_RESPONSE_MSG_TEMPLATE_2, [
+                TlvNode.primitive(TAG_PAN, must_hex("5555556543214444")),
+                TlvNode.primitive(TAG_TRACK1_DATA, raw_t1_data),
+                TlvNode.primitive(TAG_TRACK2_DISCRETIONARY, raw_t2_disc),
+                TlvNode.primitive(TAG_ATC, must_hex("0042")),
+            ]),
+        ]),
+    ]
+
+    assert max_tree_sensitivity([TlvNode.primitive(TAG_ATC, must_hex("0042"))]) == TagSensitivity.Public
+    assert max_tree_sensitivity([TlvNode.primitive(TAG_PAN, must_hex("4111119876541111"))]) == TagSensitivity.MaskedPan
+    assert max_tree_sensitivity(tree) == TagSensitivity.Secret
+
+    let redacted: Vec<TlvNode> = redact_sensitive_tlvs(tree)
+    // Idempotence: second pass is byte-for-byte identical
+    assert redact_sensitive_tlvs(redacted) == redacted
+
+    let redacted_hex: str = encode_hex(redacted)?
+    // Public fields preserved
+    assert str_contains(redacted_hex, "A1B2C3D4E5F60718")
+    assert str_contains(redacted_hex, "9F36020042")
+    // Sensitive middle PAN digits, track2, name, track1 discretionary MUST NEVER appear in redacted wire hex
+    assert !str_contains(redacted_hex, "987654")
+    assert !str_contains(redacted_hex, "654321")
+    assert !str_contains(redacted_hex, "D291220188776655")
+    assert !str_contains(redacted_hex, "4459452F4A41434B")
+    assert !str_contains(redacted_hex, "534543524554")
+    assert !str_contains(redacted_hex, "887766554433")
+
+    // Verify fixed 8-byte '*' sentinel for 57, 5F20, 9F1F, 56, 9F20
+    let sentinel: Vec<u8> = b"********"
+    assert find_tag(redacted, TAG_TRACK2_EQUIV) == .Some(TlvNode.primitive(TAG_TRACK2_EQUIV, sentinel))
+    assert find_tag(redacted, TAG_CARDHOLDER_NAME) == .Some(TlvNode.primitive(TAG_CARDHOLDER_NAME, sentinel))
+    assert find_tag(redacted, TAG_TRACK1_DISCRETIONARY) == .Some(TlvNode.primitive(TAG_TRACK1_DISCRETIONARY, sentinel))
+    assert find_tag(redacted, TAG_TRACK1_DATA) == .Some(TlvNode.primitive(TAG_TRACK1_DATA, sentinel))
+    assert find_tag(redacted, TAG_TRACK2_DISCRETIONARY) == .Some(TlvNode.primitive(TAG_TRACK2_DISCRETIONARY, sentinel))
+
+    // Exact space-delimited formatting (no leading/trailing spaces)
+    assert format_redacted_summary([
+        TlvNode.primitive(TAG_AID, b"\x01"),
+        TlvNode.primitive(TAG_APP_LABEL, b"\x02"),
+    ]) == "4F=01 50=02"
+
+    // Safe log formatter NEVER emits raw secrets even if called directly on UNREDACTED tree,
+    // AND produces identical output whether called on raw or already-redacted tree!
+    let log_from_raw: str = format_redacted_summary(tree)
+    let log_from_redacted: str = format_redacted_summary(redacted)
+    assert log_from_raw == log_from_redacted
+    assert str_contains(log_from_raw, "9F26=A1B2C3D4E5F60718")
+    assert str_contains(log_from_raw, "5A=411111******1111")
+    assert str_contains(log_from_raw, "5A=555555******4444")
+    assert str_contains(log_from_raw, "57=[REDACTED_TRACK2]")
+    assert str_contains(log_from_raw, "5F20=[REDACTED_NAME]")
+    assert str_contains(log_from_raw, "9F1F=[REDACTED_TRACK1]")
+    assert str_contains(log_from_raw, "56=[REDACTED_TRACK1]")
+    assert str_contains(log_from_raw, "9F20=[REDACTED_TRACK2]")
+    assert str_contains(log_from_raw, "9F36=0042")
+    assert !str_contains(log_from_raw, "987654")
+    assert !str_contains(log_from_raw, "654321")
+    assert !str_contains(log_from_raw, "DYE/JACK")
+    assert !str_contains(log_from_raw, "SECRET_CVV_999")
+    assert !str_contains(log_from_raw, "88776655")
+}
+
+// =============================================================================
+// 5. Seeded Property Fuzz Test (Canonical Bijection, Hostile Bytes, PCI Non-Leakage)
+// =============================================================================
+
+priv fn pick_primitive_tag(mut t: std.Tape) -> u32 {
+    let pool: [u32; 12] = [
+        TAG_AID, TAG_APP_LABEL, TAG_PAN, TAG_TRACK2_EQUIV, TAG_CARDHOLDER_NAME,
+        TAG_AIP, TAG_TVR, TAG_AMOUNT_AUTHORIZED, TAG_APP_CRYPTOGRAM, TAG_ATC,
+        TAG_TRACK1_DISCRETIONARY, 0xDF8129u32,
+    ]
+    pool[t.pick(12)]
+}
+
+priv fn pick_constructed_tag(mut t: std.Tape) -> u32 {
+    let pool: [u32; 6] = [
+        TAG_FCI_TEMPLATE, TAG_READ_RECORD_TEMPLATE, TAG_RESPONSE_MSG_TEMPLATE_2,
+        TAG_FCI_PROPRIETARY, TAG_FCI_ISSUER_DISCRETIONARY, 0xBF8101u32,
+    ]
+    pool[t.pick(6)]
+}
+
+priv fn gen_tlv_node(mut t: std.Tape, depth: u64) -> TlvNode {
+    if depth >= 3 || t.pick(4) != 0 {
+        let tag: u32 = pick_primitive_tag(mut t)
+        let len: u64 = if t.pick(10) == 0 { 130 + t.pick(8) } else { t.pick(20) }
+        let bs: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _ in 0..len {
+            bs.push(t.pick(256).to_u8())
+        }
+        TlvNode.Primitive(tag, move bs)
+    } else {
+        let tag: u32 = pick_constructed_tag(mut t)
+        let count: u64 = t.pick(4)
+        let children: Vec<TlvNode> = Vec.with_capacity<TlvNode>(count)
+        for _ in 0..count {
+            children.push(gen_tlv_node(mut t, depth + 1))
+        }
+        TlvNode.Constructed(tag, move children)
+    }
+}
+
+test "seeded fuzz: canonical tlv bijection, hostile bytes, and pci redaction idempotence" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        // 1. Structured valid TLV forest roundtrip (bytes + hex)
+        let count: u64 = 1 + t.pick(4)
+        let nodes: Vec<TlvNode> = Vec.with_capacity<TlvNode>(count)
+        for _ in 0..count {
+            nodes.push(gen_tlv_node(mut t, 0))
+        }
+        let enc: Vec<u8> = encode_tlvs(nodes)?
+        let dec: Vec<TlvNode> = parse_tlvs(enc)?
+        assert dec == nodes
+        assert encode_tlvs(dec)? == enc
+        let hex: str = encode_hex(nodes)?
+        assert parse_hex(hex)? == nodes
+
+        // 2. Redaction idempotence & non-leakage on generated trees
+        let red1: Vec<TlvNode> = redact_sensitive_tlvs(nodes)
+        let red2: Vec<TlvNode> = redact_sensitive_tlvs(red1)
+        assert red2 == red1
+        let red_enc: Vec<u8> = encode_tlvs(red1)?
+        assert parse_tlvs(red_enc)? == red1
+        let summary_raw: str = format_redacted_summary(nodes)
+        let summary_red: str = format_redacted_summary(red1)
+        assert summary_raw == summary_red
+
+        // 3. Hostile arbitrary bytes -> parser never traps; if accepted, MUST re-encode identically
+        let rlen: u64 = t.pick(48)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(rlen)
+        for _ in 0..rlen {
+            raw.push(t.pick(256).to_u8())
+        }
+        let res_one: Result<TlvNode, Error> = try parse_tlv(raw)
+        if res_one is .Ok(parsed_one) {
+            assert encode_tlv(parsed_one)? == raw
+        }
+        let res_many: Result<Vec<TlvNode>, Error> = try parse_tlvs(raw)
+        if res_many is .Ok(parsed_many) {
+            assert encode_tlvs(parsed_many)? == raw
+        }
+
+        // 4. Random 16-digit PAN with secret middle 6 digits (never all-zero) never leaks in summary
+        let bin6: [u8; 6] = [4u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+        let mid: [u8; 6] = [0u8; 6]
+        for i in 0..6 {
+            mid[i] = 1u8 + t.pick(9).to_u8()
+        }
+        let last4: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let pan_bytes: Vec<u8> = [
+            (bin6[0] << 4) | bin6[1],
+            (bin6[2] << 4) | bin6[3],
+            (bin6[4] << 4) | bin6[5],
+            (mid[0] << 4) | mid[1],
+            (mid[2] << 4) | mid[3],
+            (mid[4] << 4) | mid[5],
+            (last4[0] << 4) | last4[1],
+            (last4[2] << 4) | last4[3],
+        ]
+        let masked_str: str = mask_pan_tlv_value(pan_bytes)
+        assert masked_str == "411111******1234"
+        let masked_bytes: Vec<u8> = mask_pan_bcd_bytes(pan_bytes)
+        assert masked_bytes[3] == 0u8 && masked_bytes[4] == 0u8 && masked_bytes[5] == 0u8
+    }
+    assert seed <= std.u64.MAX
+}

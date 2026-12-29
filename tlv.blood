@@ -1,0 +1,582 @@
+namespace blood_emv
+
+/// Default maximum nesting depth for constructed BER-TLV templates.
+pub const MAX_DEPTH: u64 = 8
+/// Default maximum total BER-TLV nodes accepted per payload (anti-TLV-bomb cap).
+pub const MAX_NODES: u64 = 512
+/// Default maximum byte length for a single BER-TLV value field.
+pub const MAX_VALUE_LEN: u64 = 65_536
+/// Default maximum total byte length for a BER-TLV payload.
+pub const MAX_TOTAL_BYTES: u64 = 65_536
+
+/// Resource and canonicality limits enforced while parsing or encoding EMV BER-TLV payloads.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    /// Maximum allowed recursion depth for constructed templates.
+    pub max_depth: u64
+    /// Maximum allowed total TLV nodes (primitive + constructed) across the tree.
+    pub max_nodes: u64
+    /// Maximum allowed byte length of any single TLV value field.
+    pub max_value_len: u64
+    /// Maximum allowed total payload byte length.
+    pub max_total_bytes: u64
+    /// When `false` (EMV Book 3 Annex B1 default), Context-Specific (`9F`/`BF`) and Private (`DF`)
+    /// 2-byte tags allow tag numbers `1..=30` (e.g. `9F02`, `9F10`, `BF0C`). When `true`, enforces
+    /// strict ASN.1 X.690 canonicality requiring all multi-byte tag numbers `>= 31`.
+    pub strict_asn1_tags: bool
+}
+
+/// Returns the default EMV Book 3 Annex B1 limits (`MAX_DEPTH = 8`, `MAX_NODES = 512`,
+/// `MAX_VALUE_LEN = 65_536`, `MAX_TOTAL_BYTES = 65_536`, `strict_asn1_tags = false`).
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_depth: MAX_DEPTH,
+        max_nodes: MAX_NODES,
+        max_value_len: MAX_VALUE_LEN,
+        max_total_bytes: MAX_TOTAL_BYTES,
+        strict_asn1_tags: false,
+    }
+}
+
+/// Returns strict ASN.1 BER-TLV limits that also reject EMV low context/private 2-byte tags
+/// (`b1 < 31`, such as `9F02` or `BF0C`).
+pub fn ParseLimits.strict_asn1() -> ParseLimits {
+    ParseLimits {
+        max_depth: MAX_DEPTH,
+        max_nodes: MAX_NODES,
+        max_value_len: MAX_VALUE_LEN,
+        max_total_bytes: MAX_TOTAL_BYTES,
+        strict_asn1_tags: true,
+    }
+}
+
+/// Typed errors returned by strict EMV BER-TLV parsing, encoding, DE55 decoding, and BCD checks.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    EmptyInput,
+    UnexpectedEof,
+    TrailingBytes,
+    InputTooLarge,
+    MaxDepthExceeded,
+    MaxNodesExceeded,
+    ValueTooLarge,
+    InvalidTag,
+    NonCanonicalTag,
+    TagTooLong,
+    TagFormMismatch,
+    IndefiniteLength,
+    InvalidLength,
+    NonCanonicalLength,
+    InvalidHex,
+    InvalidBcd,
+    InvalidDate,
+    MissingMandatoryTag,
+    DuplicateTag,
+    InvalidFieldLength,
+    InvalidFieldValue,
+}
+
+/// Recursive EMV BER-TLV data object: either a primitive byte value or a constructed template.
+@derive(Eq, Show)
+pub enum TlvNode {
+    Primitive(u32, Vec<u8>)
+    Constructed(u32, Vec<TlvNode>)
+}
+
+/// Constructs a primitive `TlvNode` with the given packed tag and byte value.
+pub fn TlvNode.primitive(tag: u32, value: [u8]) -> TlvNode {
+    TlvNode.Primitive(tag, copy_bytes(value))
+}
+
+/// Constructs a constructed `TlvNode` template with the given packed tag and child nodes.
+pub fn TlvNode.constructed(tag: u32, children: [TlvNode]) -> TlvNode {
+    let out: Vec<TlvNode> = Vec.with_capacity<TlvNode>(children.len())
+    for c in children {
+        out.push(c.clone())
+    }
+    TlvNode.Constructed(tag, move out)
+}
+
+/// Returns the packed big-endian tag identifier of a `TlvNode`.
+pub fn TlvNode.tag(node: TlvNode) -> u32 {
+    match node {
+        .Primitive(t, _) => t
+        .Constructed(t, _) => t
+    }
+}
+
+/// Returns `true` if the node is a constructed BER-TLV template.
+pub fn TlvNode.is_constructed(node: TlvNode) -> bool {
+    match node {
+        .Primitive(_, _) => false
+        .Constructed(_, _) => true
+    }
+}
+
+/// Returns the leading (first wire) byte of a packed `u32` BER-TLV tag.
+pub fn tag_leading_byte(tag: u32) -> u8 {
+    if tag > 0xFFFFu32 {
+        ((tag >> 16) & 0xFFu32).to_u8()
+    } else if tag > 0xFFu32 {
+        ((tag >> 8) & 0xFFu32).to_u8()
+    } else {
+        (tag & 0xFFu32).to_u8()
+    }
+}
+
+/// Returns `true` if a packed `u32` BER-TLV tag has the constructed bit (`0x20`) set.
+pub fn is_constructed_tag(tag: u32) -> bool {
+    (tag_leading_byte(tag) & 0x20u8) != 0u8
+}
+
+priv fn push_validated_tag(
+    tag: u32,
+    strict_asn1: bool,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if tag == 0u32 || (tag >> 24) != 0u32 {
+        fail Error.InvalidTag
+    }
+    if (tag >> 8) == 0u32 {
+        let b0: u8 = tag.to_u8()
+        if b0 == 0xFFu8 || (b0 & 0x1Fu8) == 0x1Fu8 {
+            fail Error.InvalidTag
+        }
+        out.push_byte(b0)
+        return
+    }
+    if (tag >> 16) == 0u32 {
+        let b0: u8 = (tag >> 8).to_u8()
+        let b1: u8 = (tag & 0xFFu32).to_u8()
+        if b0 == 0xFFu8 || (b0 & 0x1Fu8) != 0x1Fu8 || (b1 & 0x80u8) != 0u8 {
+            fail Error.InvalidTag
+        }
+        if b1 == 0u8 || (b1 < 0x1Fu8 && (strict_asn1 || (b0 & 0x80u8) == 0u8)) {
+            fail Error.NonCanonicalTag
+        }
+        out.push_byte(b0)
+        out.push_byte(b1)
+        return
+    }
+    let b0: u8 = (tag >> 16).to_u8()
+    let b1: u8 = ((tag >> 8) & 0xFFu32).to_u8()
+    let b2: u8 = (tag & 0xFFu32).to_u8()
+    if b0 == 0xFFu8 || (b0 & 0x1Fu8) != 0x1Fu8 || (b1 & 0x80u8) == 0u8 {
+        fail Error.InvalidTag
+    }
+    if (b1 & 0x7Fu8) == 0u8 {
+        fail Error.NonCanonicalTag
+    }
+    if (b2 & 0x80u8) != 0u8 {
+        fail Error.TagTooLong
+    }
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_byte(b2)
+}
+
+/// Encodes a packed `u32` BER-TLV tag into canonical wire bytes (1–3 bytes) using EMV Book 3
+/// Annex B1 rules.
+pub fn encode_tag(tag: u32) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+    push_validated_tag(tag, false, mut out)?
+    out.into_vec()
+}
+
+/// Encodes a packed `u32` BER-TLV tag into canonical wire bytes using the specified `ParseLimits`.
+pub fn encode_tag_with_limits(tag: u32, limits: ParseLimits) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+    push_validated_tag(tag, limits.strict_asn1_tags, mut out)?
+    out.into_vec()
+}
+
+priv fn push_canonical_length(len: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if len < 128 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push_byte(0x81u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push_byte(0x82u8)
+        out.push_byte((len >> 8).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    } else if len <= 0x00FF_FFFFu64 {
+        out.push_byte(0x83u8)
+        out.push_byte((len >> 16).to_u8())
+        out.push_byte(((len >> 8) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    } else if len <= 0xFFFF_FFFFu64 {
+        out.push_byte(0x84u8)
+        out.push_byte((len >> 24).to_u8())
+        out.push_byte(((len >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((len >> 8) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    } else {
+        fail Error.ValueTooLarge
+    }
+}
+
+/// Encodes a definite-form BER-TLV length into its minimal canonical byte representation
+/// (`0x00..0x7F` short form; `0x81..0x84` long form up to `u32::MAX`).
+pub fn encode_length(len: u64) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5)
+    push_canonical_length(len, mut out)?
+    out.into_vec()
+}
+
+priv fn ensure_total_budget(current: u64, add: u64, max_total: u64) fails { Error } {
+    if add > max_total - current {
+        fail Error.InputTooLarge
+    }
+}
+
+priv fn encode_node_into(
+    node: TlvNode,
+    depth: u64,
+    mut nodes: u64,
+    limits: ParseLimits,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    nodes += 1
+    if nodes > limits.max_nodes {
+        fail Error.MaxNodesExceeded
+    }
+    match node {
+        .Primitive(tag, val) => {
+            if is_constructed_tag(tag) {
+                fail Error.TagFormMismatch
+            }
+            if val.len() > limits.max_value_len {
+                fail Error.ValueTooLarge
+            }
+            let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+            push_validated_tag(tag, limits.strict_asn1_tags, mut hdr)?
+            push_canonical_length(val.len(), mut hdr)?
+            ensure_total_budget(out.len(), hdr.len() + val.len(), limits.max_total_bytes)?
+            out.push_bytes(hdr)
+            out.push_bytes(val)
+        }
+        .Constructed(tag, children) => {
+            if !is_constructed_tag(tag) {
+                fail Error.TagFormMismatch
+            }
+            if depth >= limits.max_depth {
+                fail Error.MaxDepthExceeded
+            }
+            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+            for child in children {
+                encode_node_into(child, depth + 1, mut nodes, limits, mut payload)?
+            }
+            if payload.len() > limits.max_value_len {
+                fail Error.ValueTooLarge
+            }
+            let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+            push_validated_tag(tag, limits.strict_asn1_tags, mut hdr)?
+            push_canonical_length(payload.len(), mut hdr)?
+            ensure_total_budget(out.len(), hdr.len() + payload.len(), limits.max_total_bytes)?
+            out.push_bytes(hdr)
+            out.push_bytes(payload)
+        }
+    }
+}
+
+/// Encodes a single `TlvNode` into canonical BER-TLV bytes using default EMV limits.
+pub fn encode_tlv(node: TlvNode) -> Vec<u8> fails { Error } {
+    encode_tlv_with_limits(node, ParseLimits.default())?
+}
+
+/// Encodes a single `TlvNode` into canonical BER-TLV bytes using custom `ParseLimits`.
+pub fn encode_tlv_with_limits(node: TlvNode, limits: ParseLimits) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let nodes: u64 = 0
+    encode_node_into(node, 0, mut nodes, limits, mut out)?
+    out.into_vec()
+}
+
+/// Encodes a non-empty sequence of `TlvNode` values (such as an ISO 8583 DE55 payload) into
+/// canonical concatenated BER-TLV bytes using default EMV limits.
+pub fn encode_tlvs(nodes: [TlvNode]) -> Vec<u8> fails { Error } {
+    encode_tlvs_with_limits(nodes, ParseLimits.default())?
+}
+
+/// Encodes a non-empty sequence of `TlvNode` values into canonical BER-TLV bytes using custom
+/// `ParseLimits`.
+pub fn encode_tlvs_with_limits(nodes: [TlvNode], limits: ParseLimits) -> Vec<u8> fails { Error } {
+    if nodes.len() == 0 {
+        fail Error.EmptyInput
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for node in nodes {
+        encode_node_into(node, 0, mut count, limits, mut out)?
+    }
+    out.into_vec()
+}
+
+priv fn read_tag(
+    data: [u8],
+    mut pos: u64,
+    end: u64,
+    strict_asn1: bool,
+) -> u32 fails { Error } {
+    let b0: u8 = data[pos]
+    pos += 1
+    if b0 == 0x00u8 || b0 == 0xFFu8 {
+        fail Error.InvalidTag
+    }
+    if (b0 & 0x1Fu8) != 0x1Fu8 {
+        return b0.to_u32()
+    }
+    if pos == end {
+        fail Error.UnexpectedEof
+    }
+    let b1: u8 = data[pos]
+    pos += 1
+    if (b1 & 0x80u8) == 0u8 {
+        if b1 == 0u8 || (b1 < 0x1Fu8 && (strict_asn1 || (b0 & 0x80u8) == 0u8)) {
+            fail Error.NonCanonicalTag
+        }
+        return (b0.to_u32() << 8) | b1.to_u32()
+    }
+    if (b1 & 0x7Fu8) == 0u8 {
+        fail Error.NonCanonicalTag
+    }
+    if pos == end {
+        fail Error.UnexpectedEof
+    }
+    let b2: u8 = data[pos]
+    pos += 1
+    if (b2 & 0x80u8) != 0u8 {
+        fail Error.TagTooLong
+    }
+    (b0.to_u32() << 16) | (b1.to_u32() << 8) | b2.to_u32()
+}
+
+priv fn read_length(
+    data: [u8],
+    mut pos: u64,
+    end: u64,
+    max_value_len: u64,
+) -> u64 fails { Error } {
+    if pos == end {
+        fail Error.UnexpectedEof
+    }
+    let first: u8 = data[pos]
+    pos += 1
+    if first < 0x80u8 {
+        let len: u64 = first.to_u64()
+        if len > max_value_len {
+            fail Error.ValueTooLarge
+        }
+        return len
+    }
+    if first == 0x80u8 {
+        fail Error.IndefiniteLength
+    }
+    if first > 0x84u8 {
+        fail Error.InvalidLength
+    }
+    let num_bytes: u64 = (first - 0x80u8).to_u64()
+    if num_bytes > end - pos {
+        fail Error.UnexpectedEof
+    }
+    if data[pos] == 0u8 {
+        fail Error.NonCanonicalLength
+    }
+    let len: u64 = 0
+    for _ in 0..num_bytes {
+        len = (len << 8) | data[pos].to_u64()
+        pos += 1
+    }
+    if len < 128 {
+        fail Error.NonCanonicalLength
+    }
+    if len > max_value_len {
+        fail Error.ValueTooLarge
+    }
+    len
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn parse_node(
+    data: [u8],
+    mut pos: u64,
+    end: u64,
+    depth: u64,
+    mut nodes: u64,
+    limits: ParseLimits,
+) -> TlvNode fails { Error } {
+    nodes += 1
+    if nodes > limits.max_nodes {
+        fail Error.MaxNodesExceeded
+    }
+    let tag: u32 = read_tag(data, mut pos, end, limits.strict_asn1_tags)?
+    let len: u64 = read_length(data, mut pos, end, limits.max_value_len)?
+    if len > end - pos {
+        fail Error.UnexpectedEof
+    }
+    let val_end: u64 = pos + len
+    if is_constructed_tag(tag) {
+        if depth >= limits.max_depth {
+            fail Error.MaxDepthExceeded
+        }
+        let children: Vec<TlvNode> = Vec.new<TlvNode>()
+        while pos != val_end {
+            children.push(parse_node(data, mut pos, val_end, depth + 1, mut nodes, limits)?)
+        }
+        TlvNode.Constructed(tag, move children)
+    } else {
+        let value: Vec<u8> = copy_bytes(data[pos .. val_end])
+        pos = val_end
+        TlvNode.Primitive(tag, move value)
+    }
+}
+
+/// Parses exactly one BER-TLV node (primitive or constructed) using default EMV limits, rejecting
+/// empty inputs and trailing bytes.
+pub fn parse_tlv(data: [u8]) -> TlvNode fails { Error } {
+    parse_tlv_with_limits(data, ParseLimits.default())?
+}
+
+/// Parses exactly one BER-TLV node using custom `ParseLimits`, rejecting empty inputs and
+/// trailing bytes.
+pub fn parse_tlv_with_limits(data: [u8], limits: ParseLimits) -> TlvNode fails { Error } {
+    let n: u64 = data.len()
+    if n == 0 {
+        fail Error.EmptyInput
+    }
+    if n > limits.max_total_bytes {
+        fail Error.InputTooLarge
+    }
+    let pos: u64 = 0
+    let nodes: u64 = 0
+    let node: TlvNode = parse_node(data, mut pos, n, 0, mut nodes, limits)?
+    if pos != n {
+        fail Error.TrailingBytes
+    }
+    node
+}
+
+/// Parses a concatenated sequence of BER-TLV nodes (such as an ISO 8583 DE55 payload) using
+/// default EMV limits.
+pub fn parse_tlvs(data: [u8]) -> Vec<TlvNode> fails { Error } {
+    parse_tlvs_with_limits(data, ParseLimits.default())?
+}
+
+/// Parses a concatenated sequence of BER-TLV nodes using custom `ParseLimits`.
+pub fn parse_tlvs_with_limits(data: [u8], limits: ParseLimits) -> Vec<TlvNode> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0 {
+        fail Error.EmptyInput
+    }
+    if n > limits.max_total_bytes {
+        fail Error.InputTooLarge
+    }
+    let pos: u64 = 0
+    let count: u64 = 0
+    let out: Vec<TlvNode> = Vec.new<TlvNode>()
+    while pos != n {
+        out.push(parse_node(data, mut pos, n, 0, mut count, limits)?)
+    }
+    out
+}
+
+priv fn hex_digit_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10u8)
+    }
+}
+
+/// Encodes a byte slice as an uppercase hexadecimal string.
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        out.push_byte(hex_digit_upper(b >> 4))
+        out.push_byte(hex_digit_upper(b & 0x0Fu8))
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats a packed `u32` BER-TLV tag as an uppercase hexadecimal string (2, 4, or 6 hex digits).
+pub fn tag_to_hex(tag: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6)
+    if tag > 0xFFFFu32 {
+        let b0: u8 = ((tag >> 16) & 0xFFu32).to_u8()
+        out.push_byte(hex_digit_upper(b0 >> 4))
+        out.push_byte(hex_digit_upper(b0 & 0x0Fu8))
+    }
+    if tag > 0xFFu32 {
+        let b1: u8 = ((tag >> 8) & 0xFFu32).to_u8()
+        out.push_byte(hex_digit_upper(b1 >> 4))
+        out.push_byte(hex_digit_upper(b1 & 0x0Fu8))
+    }
+    let b2: u8 = (tag & 0xFFu32).to_u8()
+    out.push_byte(hex_digit_upper(b2 >> 4))
+    out.push_byte(hex_digit_upper(b2 & 0x0Fu8))
+    out.to_str() ?? ""
+}
+
+priv fn decode_hex_strict(hex: str) -> Vec<u8> fails { Error } {
+    let raw: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    match raw {
+        .Ok(bs) => bs
+        .Err(_) => fail Error.InvalidHex
+    }
+}
+
+/// Decodes a hexadecimal ISO 8583 DE55 payload string into a sequence of BER-TLV nodes.
+pub fn parse_hex(hex: str) -> Vec<TlvNode> fails { Error } {
+    let raw: Vec<u8> = decode_hex_strict(hex)?
+    parse_tlvs(raw)?
+}
+
+/// Decodes a hexadecimal string representing a single root BER-TLV node (such as an FCI `6F` or
+/// response template `77`).
+pub fn parse_tlv_hex(hex: str) -> TlvNode fails { Error } {
+    let raw: Vec<u8> = decode_hex_strict(hex)?
+    parse_tlv(raw)?
+}
+
+/// Encodes a sequence of BER-TLV nodes into an uppercase hexadecimal DE55 string.
+pub fn encode_hex(nodes: [TlvNode]) -> str fails { Error } {
+    let raw: Vec<u8> = encode_tlvs(nodes)?
+    bytes_to_hex(raw)
+}
+
+/// Encodes a single BER-TLV node into an uppercase hexadecimal string.
+pub fn encode_tlv_hex(node: TlvNode) -> str fails { Error } {
+    let raw: Vec<u8> = encode_tlv(node)?
+    bytes_to_hex(raw)
+}
+
+/// Searches a sequence of BER-TLV nodes recursively (depth-first) and returns the first node
+/// matching `tag`.
+pub fn find_tag(nodes: [TlvNode], tag: u32) -> Option<TlvNode> {
+    for node in nodes {
+        match node {
+            .Primitive(t, v) => {
+                if t == tag {
+                    return .Some(TlvNode.Primitive(t, v.clone()))
+                }
+            }
+            .Constructed(t, children) => {
+                if t == tag {
+                    return .Some(TlvNode.Constructed(t, children.clone()))
+                }
+                let nested: Option<TlvNode> = find_tag(children, tag)
+                if nested is .Some(found) {
+                    return .Some(found)
+                }
+            }
+        }
+    }
+    .None
+}

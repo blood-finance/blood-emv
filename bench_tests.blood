@@ -1,0 +1,36 @@
+namespace blood_emv
+
+/// Benchmarks parsing a realistic 22-tag ISO 8583 DE55 EMV ARQC hex payload and extracting a
+/// validated typed `De55Summary`.
+pub fn bench_parse_de55_arqc(mut b: std.perf.Bencher) -> u64 {
+    let de55_hex: str = "9F2608A1B2C3D4E5F607189F2701809F100706010A03A000009F3704112233449F36020042950580000480009A032612299C01009F02060000000125005F2A02084082025C009F1A0208409F03060000000005009F3303E0F8C89F34034203009F3501229F1E0831323334353637388407A00000000310109F0902008C9F4104000001239F6E04207000005F340101"
+    let acc: u64 = 0
+    while b.step() {
+        let nodes_res: Result<Vec<TlvNode>, Error> = try parse_hex(de55_hex)
+        assert nodes_res.is_ok()
+        if nodes_res is .Ok(nodes) {
+            let sum_res: Result<De55Summary, Error> = try extract_de55_summary(nodes)
+            assert sum_res.is_ok()
+            if sum_res is .Ok(summary) {
+                acc += summary.amount_authorized + summary.atc.to_u64()
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks recursive PCI-safe redaction and structured safe log formatting over a nested
+/// Read Record `70` + DE55 payload containing `5A` PAN, `57` Track 2, `5F20` Name, and `9F1F`.
+pub fn bench_redact_de55_arqc(mut b: std.perf.Bencher) -> u64 {
+    let sensitive_hex: str = "9F2608A1B2C3D4E5F607189F2701809F360200429F02060000000125005F2A02084070395A08411111987654111157114111119876541111D2912201887766554F5F20084459452F4A41434B9F1F0E5345435245545F4356565F393939"
+    let parsed_res: Result<Vec<TlvNode>, Error> = try parse_hex(sensitive_hex)
+    assert parsed_res.is_ok()
+    let nodes: Vec<TlvNode> = if parsed_res is .Ok(ns) { ns } else { Vec.new<TlvNode>() }
+    let acc: u64 = 0
+    while b.step() {
+        let redacted: Vec<TlvNode> = redact_sensitive_tlvs(nodes)
+        let log_line: str = format_redacted_summary(redacted)
+        acc += log_line.len()
+    }
+    acc.black_box()
+}
