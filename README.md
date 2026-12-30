@@ -1,10 +1,10 @@
 # `blood-emv`
 
+**A pure, deterministic, zero-capability (`caps: []`) EMV BER-TLV parser, canonical encoder, ISO 8583 DE55 ICC tag registry, and fail-closed PCI redactor written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and **not** a substitute for EMVCo L2/L3 kernel certification, PCI-DSS certification, HSM cryptogram verification, encryption, or full cardholder data environment (CDE) controls. Do not deploy to production cardholder data environments without an independent security and PCI-DSS assessment.
 
-**`blood-emv`** is a pure, deterministic, zero-capability (`caps: []`) EMV BER-TLV (ISO/IEC 7816-4 / EMV Book 3 Annex B) parser, canonical encoder, ISO 8583 DE55 ICC tag registry, and PCI-safe redactor written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations**.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations**.
 
 ## Verification & Performance Scorecard
 
@@ -55,6 +55,8 @@ pub fn inspect_de55(de55_hex: str) -> str fails { blood_emv.Error } {
     "type=${summary.cryptogram_type} amount=${summary.amount_authorized} ccy=${summary.currency_code} tlv=${log_line}"
 }
 ```
+
+> Star `blood-emv` to keep strict BER-TLV decoding, DE55 ARQC extraction, and fail-closed EMV tag redaction handy.
 
 ## Verification & Benchmarks
 
