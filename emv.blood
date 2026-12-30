@@ -34,6 +34,8 @@ pub const TAG_AIP: u32 = 0x82u32
 pub const TAG_DF_NAME: u32 = 0x84u32
 /// Tag `95`: Terminal Verification Results (TVR, 5 bytes).
 pub const TAG_TVR: u32 = 0x95u32
+/// Tag `99`: Transaction Personal Identification Number (PIN) Data (sensitive auth secret).
+pub const TAG_TXN_PIN_DATA: u32 = 0x99u32
 /// Tag `9A`: Transaction Date (YYMMDD, 3-byte BCD).
 pub const TAG_TXN_DATE: u32 = 0x9Au32
 /// Tag `9C`: Transaction Type (1-byte BCD).
@@ -44,6 +46,8 @@ pub const TAG_AMOUNT_AUTHORIZED: u32 = 0x9F02u32
 pub const TAG_AMOUNT_OTHER: u32 = 0x9F03u32
 /// Tag `9F09`: Application Version Number.
 pub const TAG_APP_VERSION: u32 = 0x9F09u32
+/// Tag `9F0B`: Cardholder Name Extended (sensitive PII).
+pub const TAG_CARDHOLDER_NAME_EXT: u32 = 0x9F0Bu32
 /// Tag `9F10`: Issuer Application Data (IAD).
 pub const TAG_ISSUER_APP_DATA: u32 = 0x9F10u32
 /// Tag `9F1A`: Terminal Country Code (ISO 3166-1 numeric, 2-byte BCD).
@@ -70,6 +74,8 @@ pub const TAG_ATC: u32 = 0x9F36u32
 pub const TAG_UNPREDICTABLE_NUMBER: u32 = 0x9F37u32
 /// Tag `9F41`: Transaction Sequence Counter (BCD).
 pub const TAG_TXN_SEQ_COUNTER: u32 = 0x9F41u32
+/// Tag `9F6B`: Track 2 Data (Mastercard contactless/mag-stripe, sensitive cardholder data).
+pub const TAG_TRACK2_DATA: u32 = 0x9F6Bu32
 /// Tag `9F6E`: Form Factor Indicator / Third Party Data.
 pub const TAG_FORM_FACTOR: u32 = 0x9F6Eu32
 /// Tag `A5`: FCI Proprietary Template (constructed).
@@ -138,11 +144,13 @@ pub fn lookup_tag(tag: u32) -> Option<EmvTagInfo> {
         0x82u32 => .Some(tag_info(TAG_AIP, "Application Interchange Profile", TagFormat.Binary, false, TagSensitivity.Public))
         0x84u32 => .Some(tag_info(TAG_DF_NAME, "Dedicated File Name", TagFormat.Binary, false, TagSensitivity.Public))
         0x95u32 => .Some(tag_info(TAG_TVR, "Terminal Verification Results", TagFormat.Binary, false, TagSensitivity.Public))
+        0x99u32 => .Some(tag_info(TAG_TXN_PIN_DATA, "Transaction PIN Data", TagFormat.Binary, false, TagSensitivity.Secret))
         0x9Au32 => .Some(tag_info(TAG_TXN_DATE, "Transaction Date", TagFormat.NumericBcd, false, TagSensitivity.Public))
         0x9Cu32 => .Some(tag_info(TAG_TXN_TYPE, "Transaction Type", TagFormat.NumericBcd, false, TagSensitivity.Public))
         0x9F02u32 => .Some(tag_info(TAG_AMOUNT_AUTHORIZED, "Amount, Authorised", TagFormat.NumericBcd, false, TagSensitivity.Public))
         0x9F03u32 => .Some(tag_info(TAG_AMOUNT_OTHER, "Amount, Other", TagFormat.NumericBcd, false, TagSensitivity.Public))
         0x9F09u32 => .Some(tag_info(TAG_APP_VERSION, "Application Version Number", TagFormat.Binary, false, TagSensitivity.Public))
+        0x9F0Bu32 => .Some(tag_info(TAG_CARDHOLDER_NAME_EXT, "Cardholder Name Extended", TagFormat.Text, false, TagSensitivity.Secret))
         0x9F10u32 => .Some(tag_info(TAG_ISSUER_APP_DATA, "Issuer Application Data", TagFormat.Binary, false, TagSensitivity.Public))
         0x9F1Au32 => .Some(tag_info(TAG_TERMINAL_COUNTRY_CODE, "Terminal Country Code", TagFormat.NumericBcd, false, TagSensitivity.Public))
         0x9F1Eu32 => .Some(tag_info(TAG_IFD_SERIAL, "IFD Serial Number", TagFormat.Text, false, TagSensitivity.Public))
@@ -156,6 +164,7 @@ pub fn lookup_tag(tag: u32) -> Option<EmvTagInfo> {
         0x9F36u32 => .Some(tag_info(TAG_ATC, "Application Transaction Counter", TagFormat.Binary, false, TagSensitivity.Public))
         0x9F37u32 => .Some(tag_info(TAG_UNPREDICTABLE_NUMBER, "Unpredictable Number", TagFormat.Binary, false, TagSensitivity.Public))
         0x9F41u32 => .Some(tag_info(TAG_TXN_SEQ_COUNTER, "Transaction Sequence Counter", TagFormat.NumericBcd, false, TagSensitivity.Public))
+        0x9F6Bu32 => .Some(tag_info(TAG_TRACK2_DATA, "Track 2 Data", TagFormat.Binary, false, TagSensitivity.Secret))
         0x9F6Eu32 => .Some(tag_info(TAG_FORM_FACTOR, "Form Factor Indicator", TagFormat.Binary, false, TagSensitivity.Public))
         0xA5u32 => .Some(tag_info(TAG_FCI_PROPRIETARY, "FCI Proprietary Template", TagFormat.Template, true, TagSensitivity.Public))
         0xBF0Cu32 => .Some(tag_info(TAG_FCI_ISSUER_DISCRETIONARY, "FCI Issuer Discretionary Data", TagFormat.Template, true, TagSensitivity.Public))
@@ -163,12 +172,45 @@ pub fn lookup_tag(tag: u32) -> Option<EmvTagInfo> {
     }
 }
 
-/// Returns the PCI sensitivity classification for a BER-TLV tag.
+/// Returns the fail-closed PCI sensitivity classification for a BER-TLV tag.
+/// Only tags explicitly allowlisted in the EMV registry as non-sensitive return
+/// `TagSensitivity.Public`; `5A` returns `TagSensitivity.MaskedPan`; all known secret tags
+/// (`56`, `57`, `5F20`, `99`, `9F0B`, `9F1F`, `9F20`, `9F6B`) and ALL unregistered or
+/// proprietary tags default to `TagSensitivity.Secret`.
 pub fn tag_sensitivity(tag: u32) -> TagSensitivity {
     match tag {
         0x5Au32 => TagSensitivity.MaskedPan
-        0x56u32 | 0x57u32 | 0x5F20u32 | 0x9F1Fu32 | 0x9F20u32 => TagSensitivity.Secret
-        _ => TagSensitivity.Public
+        0x4Fu32
+        | 0x50u32
+        | 0x5F24u32
+        | 0x5F2Au32
+        | 0x5F34u32
+        | 0x6Fu32
+        | 0x70u32
+        | 0x77u32
+        | 0x82u32
+        | 0x84u32
+        | 0x95u32
+        | 0x9Au32
+        | 0x9Cu32
+        | 0x9F02u32
+        | 0x9F03u32
+        | 0x9F09u32
+        | 0x9F10u32
+        | 0x9F1Au32
+        | 0x9F1Eu32
+        | 0x9F26u32
+        | 0x9F27u32
+        | 0x9F33u32
+        | 0x9F34u32
+        | 0x9F35u32
+        | 0x9F36u32
+        | 0x9F37u32
+        | 0x9F41u32
+        | 0x9F6Eu32
+        | 0xA5u32
+        | 0xBF0Cu32 => TagSensitivity.Public
+        _ => TagSensitivity.Secret
     }
 }
 

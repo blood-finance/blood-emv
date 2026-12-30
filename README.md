@@ -11,10 +11,10 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (319 cases, 14 corpus, **1,057 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (236/236 viable killed, **0 survived**, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_parse_de55_arqc`: **370.2 ns/iter** (p95 378.1 ns) · `bench_redact_de55_arqc`: **474.3 ns/iter** (p95 481.2 ns) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 12/12 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (296 cases, 14 corpus, **1,084 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (240/240 viable killed, **0 survived**, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_parse_de55_arqc`: **378.4 ns/iter** (p95 383.1 ns) · `bench_redact_de55_arqc`: **496.2 ns/iter** (p95 514.8 ns) |
 
 ## Features (`v0.1.0`)
 
@@ -25,15 +25,16 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
   - Anti-TLV-bomb resource caps (`ParseLimits`: `MAX_DEPTH = 8`, `MAX_NODES = 512`, `MAX_VALUE_LEN = 65_536`, `MAX_TOTAL_BYTES = 65_536`) enforced on both parse and encode.
   - Deterministic canonical encoder (`encode_tlv`, `encode_tlvs`, `encode_tag`, `encode_length`) and ISO 8583 DE55 hex helpers (`parse_hex`, `encode_hex`, `parse_tlv_hex`, `encode_tlv_hex`, `find_tag`).
 - **Core EMV / DE55 Tag Registry & Typed Authorization Extractor (`emv.blood`):**
-  - Static lookup registry (`lookup_tag`, `tag_sensitivity`) covering 36 core EMV/DE55 and constructed template tags (`4F`, `50`, `56`, `57`, `5A`, `5F20`, `5F24`, `5F2A`, `5F34`, `6F`, `70`, `77`, `82`, `84`, `95`, `9A`, `9C`, `9F02`, `9F03`, `9F09`, `9F10`, `9F1A`, `9F1E`, `9F1F`, `9F20`, `9F26`, `9F27`, `9F33`, `9F34`, `9F35`, `9F36`, `9F37`, `9F41`, `9F6E`, `A5`, `BF0C`).
+  - Static lookup registry (`lookup_tag`, `tag_sensitivity`) covering 39 core EMV/DE55 and constructed template tags (`4F`, `50`, `56`, `57`, `5A`, `5F20`, `5F24`, `5F2A`, `5F34`, `6F`, `70`, `77`, `82`, `84`, `95`, `99`, `9A`, `9C`, `9F02`, `9F03`, `9F09`, `9F0B`, `9F10`, `9F1A`, `9F1E`, `9F1F`, `9F20`, `9F26`, `9F27`, `9F33`, `9F34`, `9F35`, `9F36`, `9F37`, `9F41`, `9F6B`, `9F6E`, `A5`, `BF0C`).
   - Typed `extract_de55_summary` validating mandatory ARQC authorization tags (`9F26` 8-byte cryptogram, `9F27` 1-byte CID decoding `Aac`/`Tc`/`Arqc` while rejecting reserved `0xC0`, `9F36` 2-byte `u16` ATC, `82` 2-byte AIP, `95` 5-byte TVR, `9F02` 6-byte strict BCD `u64` amount, `5F2A` 2-byte strict BCD ISO 4217 currency code `1..=999`, `9F37` 4-byte Unpredictable Number, `9A` 3-byte strict BCD `YYMMDD` calendar date) and optional tags (`9C`, `9F1A`, `9F03`), rejecting missing mandatory tags and duplicate-tag smuggling.
   - Strict BCD, calendar date, compressed-numeric (`5A`), and Track 2 Equivalent (`57`) nibble validators (`decode_bcd_u64`, `decode_bcd_date`, `decode_compressed_numeric`, `is_valid_track2_equiv`).
-- **PCI-Safe Monotonic Redaction & Safe Logging (`redact.blood`):**
+- **PCI-Safe Fail-Closed Monotonic Redaction & Safe Logging (`redact.blood`):**
   - Monotonic sensitivity lattice (`TagSensitivity`: `Public < MaskedPan < Secret`) with join `strictest_sensitivity` and recursive `max_tree_sensitivity`.
-  - Recursive, idempotent `redact_sensitive_tlvs` / `redact_sensitive_tlv` descending through top-level and constructed templates (`6F`, `70`, `77`, `A5`, `BF0C`, etc.):
-    - `5A` (PAN): preserves first 6 (BIN) + last 4 digits and zeroes middle nibbles for valid PANs `> 10` digits; fails closed to `0xFF` pad bytes for PANs `<= 10` digits or malformed inputs.
-    - `57` (Track 2 Equivalent), `5F20` (Cardholder Name), `9F1F` (Track 1 Discretionary), `56` (Track 1 Data), `9F20` (Track 2 Discretionary): scrubbed to fixed 8-byte `"********"` sentinel bytes.
-  - Safe structured log formatter `format_redacted_summary` that **never** emits raw `5A`/`57`/`5F20`/`9F1F`/`56`/`9F20` bytes and formats `5A` as `"411111******1111"` (or `"[REDACTED_PAN]"`).
+  - **Fail-closed allowlist policy:** `tag_sensitivity` returns `TagSensitivity.Public` **only** for explicitly allowlisted non-sensitive EMV registry tags; **all** known secret tags (`56` Track 1, `57` Track 2 Equivalent, `5F20` Cardholder Name, `99` Transaction PIN Data, `9F0B` Cardholder Name Extended, `9F1F` Track 1 Discretionary, `9F20` Track 2 Discretionary, `9F6B` Mastercard Track 2 Data) and **every unregistered or proprietary tag** default to `TagSensitivity.Secret`.
+  - Recursive, idempotent `redact_sensitive_tlvs` / `redact_sensitive_tlv` descending through top-level and constructed templates (both known templates `6F`/`70`/`77`/`A5`/`BF0C` and unknown constructed containers so nested unknown/sensitive primitives are still scrubbed):
+    - `5A` (PAN): enforces **>= 6 masked middle digits** for valid `13..=19`-digit PANs by keeping `min(6, digits - 10)` leading digits (3 for 13-digit, 4 for 14-digit, 5 for 15-digit, 6 for 16..=19-digit) + last 4 digits and zeroing middle nibbles; **fails closed** to full redaction (`0xFF` pad bytes / zero digits leaked) for any PAN with `< 13` digits, `> 19` digits, or malformed bytes.
+    - All `Secret` tags (`56`, `57`, `5F20`, `99`, `9F0B`, `9F1F`, `9F20`, `9F6B`, and all unregistered/proprietary primitive tags): scrubbed to fixed 8-byte `"********"` sentinel bytes.
+  - Safe structured log formatter `format_redacted_summary` that **never** emits raw bytes for any non-allowlisted tag (emitting masked PANs / `"[REDACTED_PAN]"` for `5A`, typed labels for known secrets, and `"[REDACTED]"` for unknown primitive tags).
 
 ## Install
 
@@ -72,8 +73,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_emv.bench_parse_de55_arqc` | **370.2 ns/iter** | 378.1 ns/iter | 1.8 MiB | Full 22-tag ISO 8583 DE55 ARQC hex parse + strict typed `De55Summary` extraction (~2.70M DE55/sec) |
-| `blood_emv.bench_redact_de55_arqc` | **474.3 ns/iter** | 481.2 ns/iter | 1.8 MiB | Recursive PCI redaction across nested `70` Read Record template (`5A`/`57`/`5F20`/`9F1F`) + safe log format (~2.11M/sec) |
+| `blood_emv.bench_parse_de55_arqc` | **378.4 ns/iter** | 383.1 ns/iter | 1.8 MiB | Full 22-tag ISO 8583 DE55 ARQC hex parse + strict typed `De55Summary` extraction (~2.64M DE55/sec) |
+| `blood_emv.bench_redact_de55_arqc` | **496.2 ns/iter** | 514.8 ns/iter | 1.8 MiB | Recursive fail-closed PCI redaction across nested `70` Read Record template (`5A`/`57`/`5F20`/`9F1F`) + safe log format (~2.02M/sec) |
 
 ## Contributing & Security
 

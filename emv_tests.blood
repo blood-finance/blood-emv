@@ -469,16 +469,17 @@ test "anti-dos parse and encode limits: depth bomb, node cap, value len, total b
 // =============================================================================
 
 test "emv tag registry covers all core de55 and template tags accurately" {
-    let all_tags: [u32; 36] = [
+    let all_tags: [u32; 39] = [
         TAG_AID, TAG_APP_LABEL, TAG_TRACK1_DATA, TAG_TRACK2_EQUIV, TAG_PAN,
         TAG_CARDHOLDER_NAME, TAG_APP_EXPIRY_DATE, TAG_TXN_CURRENCY_CODE, TAG_PAN_SEQ_NUM,
         TAG_FCI_TEMPLATE, TAG_READ_RECORD_TEMPLATE, TAG_RESPONSE_MSG_TEMPLATE_2,
-        TAG_AIP, TAG_DF_NAME, TAG_TVR, TAG_TXN_DATE, TAG_TXN_TYPE,
-        TAG_AMOUNT_AUTHORIZED, TAG_AMOUNT_OTHER, TAG_APP_VERSION, TAG_ISSUER_APP_DATA,
-        TAG_TERMINAL_COUNTRY_CODE, TAG_IFD_SERIAL, TAG_TRACK1_DISCRETIONARY,
+        TAG_AIP, TAG_DF_NAME, TAG_TVR, TAG_TXN_PIN_DATA, TAG_TXN_DATE, TAG_TXN_TYPE,
+        TAG_AMOUNT_AUTHORIZED, TAG_AMOUNT_OTHER, TAG_APP_VERSION, TAG_CARDHOLDER_NAME_EXT,
+        TAG_ISSUER_APP_DATA, TAG_TERMINAL_COUNTRY_CODE, TAG_IFD_SERIAL, TAG_TRACK1_DISCRETIONARY,
         TAG_TRACK2_DISCRETIONARY, TAG_APP_CRYPTOGRAM, TAG_CID, TAG_TERMINAL_CAPABILITIES,
         TAG_CVM_RESULTS, TAG_TERMINAL_TYPE, TAG_ATC, TAG_UNPREDICTABLE_NUMBER,
-        TAG_TXN_SEQ_COUNTER, TAG_FORM_FACTOR, TAG_FCI_PROPRIETARY, TAG_FCI_ISSUER_DISCRETIONARY,
+        TAG_TXN_SEQ_COUNTER, TAG_TRACK2_DATA, TAG_FORM_FACTOR, TAG_FCI_PROPRIETARY,
+        TAG_FCI_ISSUER_DISCRETIONARY,
     ]
     for tag in all_tags {
         let info_opt: Option<EmvTagInfo> = lookup_tag(tag)
@@ -495,13 +496,20 @@ test "emv tag registry covers all core de55 and template tags accurately" {
             }
         }
     }
+    // Fail-closed: unknown / unregistered tags MUST default to Secret (never Public)
     assert lookup_tag(0xDF77u32) == .None
+    assert tag_sensitivity(0xDF77u32) == TagSensitivity.Secret
+    assert tag_sensitivity(0xDF7Fu32) == TagSensitivity.Secret
+    assert tag_sensitivity(0x9F7Eu32) == TagSensitivity.Secret
     assert tag_sensitivity(TAG_PAN) == TagSensitivity.MaskedPan
     assert tag_sensitivity(TAG_TRACK2_EQUIV) == TagSensitivity.Secret
     assert tag_sensitivity(TAG_CARDHOLDER_NAME) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_CARDHOLDER_NAME_EXT) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_TXN_PIN_DATA) == TagSensitivity.Secret
     assert tag_sensitivity(TAG_TRACK1_DISCRETIONARY) == TagSensitivity.Secret
     assert tag_sensitivity(TAG_TRACK1_DATA) == TagSensitivity.Secret
     assert tag_sensitivity(TAG_TRACK2_DISCRETIONARY) == TagSensitivity.Secret
+    assert tag_sensitivity(TAG_TRACK2_DATA) == TagSensitivity.Secret
     assert tag_sensitivity(TAG_APP_CRYPTOGRAM) == TagSensitivity.Public
 }
 
@@ -720,29 +728,57 @@ test "pci monotonic sensitivity lattice and pan masking boundaries" {
     assert strictest_sensitivity(TagSensitivity.Secret, TagSensitivity.MaskedPan) == TagSensitivity.Secret
     assert strictest_sensitivity(TagSensitivity.Secret, TagSensitivity.Secret) == TagSensitivity.Secret
 
-    // 16-digit PAN: keeps first 6 + last 4, zeroes middle nibbles
+    // 16-digit PAN: keeps first 6 + 6 masked + last 4
     let pan16: Vec<u8> = must_hex("4111112233441111")
     assert mask_pan_bcd_bytes(pan16) == must_hex("4111110000001111")
     assert mask_pan_bcd_bytes(mask_pan_bcd_bytes(pan16)) == must_hex("4111110000001111")
     assert mask_pan_tlv_value(pan16) == "411111******1111"
     assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan16)) == "411111******1111"
 
-    // 15-digit odd PAN with trailing 0xF pad (Amex)
-    let pan15: Vec<u8> = must_hex("378282246310005F")
-    assert mask_pan_bcd_bytes(pan15) == must_hex("378282000000005F")
-    assert mask_pan_tlv_value(pan15) == "378282*****0005"
+    // 15-digit odd PAN with trailing 0xF pad (Amex): keeps first 5 + 6 masked + last 4
+    let pan15: Vec<u8> = must_hex("378289246318765F")
+    assert mask_pan_bcd_bytes(pan15) == must_hex("378280000008765F")
+    assert mask_pan_bcd_bytes(mask_pan_bcd_bytes(pan15)) == must_hex("378280000008765F")
+    assert mask_pan_tlv_value(pan15) == "37828******8765"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan15)) == "37828******8765"
 
-    // 19-digit PAN with trailing 0xF pad
+    // 14-digit PAN: keeps first 4 + 6 masked + last 4
+    let pan14: Vec<u8> = must_hex("41119988771234")
+    assert mask_pan_bcd_bytes(pan14) == must_hex("41110000001234")
+    assert mask_pan_bcd_bytes(mask_pan_bcd_bytes(pan14)) == must_hex("41110000001234")
+    assert mask_pan_tlv_value(pan14) == "4111******1234"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan14)) == "4111******1234"
+
+    // Exact 13-digit lower boundary: keeps first 3 + 6 masked + last 4
+    let pan13: Vec<u8> = must_hex("4119876541234F")
+    assert mask_pan_bcd_bytes(pan13) == must_hex("4110000001234F")
+    assert mask_pan_bcd_bytes(mask_pan_bcd_bytes(pan13)) == must_hex("4110000001234F")
+    assert mask_pan_tlv_value(pan13) == "411******1234"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan13)) == "411******1234"
+
+    // Exact 19-digit upper boundary with trailing 0xF pad: keeps first 6 + 9 masked + last 4
     let pan19: Vec<u8> = must_hex("6221269876543211234F")
     assert mask_pan_bcd_bytes(pan19) == must_hex("6221260000000001234F")
     assert mask_pan_tlv_value(pan19) == "622126*********1234"
 
-    // Exact 11-digit boundary (11 > 10: keeps 6 + 1 masked + 4)
-    let pan11: Vec<u8> = must_hex("41111191234F")
-    assert mask_pan_bcd_bytes(pan11) == must_hex("41111101234F")
-    assert mask_pan_tlv_value(pan11) == "411111*1234"
+    // 20-digit (> 19) PAN: fail-closed FULL redaction with 0xFF pad bytes!
+    let pan20: Vec<u8> = must_hex("41111122334455667788")
+    assert mask_pan_bcd_bytes(pan20) == must_hex("FFFFFFFFFFFFFFFFFFFF")
+    assert mask_pan_tlv_value(pan20) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan20)) == "[REDACTED_PAN]"
 
-    // Exact 10-digit boundary (10 <= 10: fail-closed FULL redaction with 0xFF pad bytes!)
+    // 12-digit and 11-digit (< 13) PANs: fail-closed FULL redaction (zero digits leaked!)
+    let pan12: Vec<u8> = must_hex("411111981234")
+    assert mask_pan_bcd_bytes(pan12) == must_hex("FFFFFFFFFFFF")
+    assert mask_pan_tlv_value(pan12) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan12)) == "[REDACTED_PAN]"
+
+    let pan11: Vec<u8> = must_hex("41111191234F")
+    assert mask_pan_bcd_bytes(pan11) == must_hex("FFFFFFFFFFFF")
+    assert mask_pan_tlv_value(pan11) == "[REDACTED_PAN]"
+    assert mask_pan_tlv_value(mask_pan_bcd_bytes(pan11)) == "[REDACTED_PAN]"
+
+    // 10-digit (< 13) PAN: fail-closed FULL redaction with 0xFF pad bytes!
     let pan10: Vec<u8> = must_hex("4111111234")
     assert mask_pan_bcd_bytes(pan10) == must_hex("FFFFFFFFFF")
     assert mask_pan_tlv_value(pan10) == "[REDACTED_PAN]"
@@ -844,6 +880,98 @@ test "recursive pci redaction across top-level and nested 70/77/6f templates nev
     assert !str_contains(log_from_raw, "DYE/JACK")
     assert !str_contains(log_from_raw, "SECRET_CVV_999")
     assert !str_contains(log_from_raw, "88776655")
+}
+
+test "fail-closed pci redaction scrubs 9f6b/9f0b/99 and unknown tags while preserving public tags" {
+    let raw_mc_t2: Vec<u8> = must_hex("5413330089601234D2912201987654321F")
+    let raw_name_ext: Vec<u8> = must_hex("4A41434B2044594520455854")
+    let raw_pin: Vec<u8> = must_hex("041234FFFFFFFFFF")
+    let raw_prop_df7f: Vec<u8> = must_hex("DEADBEEFCAFEBABE")
+    let raw_prop_9f7e: Vec<u8> = must_hex("1122334455667788")
+
+    // Unknown constructed container (BF8101) still recurses: unknown primitive children are scrubbed,
+    // while allowlisted Public primitive children pass through cleanly.
+    let tree: Vec<TlvNode> = [
+        TlvNode.primitive(TAG_APP_CRYPTOGRAM, must_hex("A1B2C3D4E5F60718")),
+        TlvNode.primitive(TAG_ATC, must_hex("0042")),
+        TlvNode.primitive(TAG_AIP, must_hex("5C00")),
+        TlvNode.primitive(TAG_TVR, must_hex("8000048000")),
+        TlvNode.primitive(TAG_AMOUNT_AUTHORIZED, must_hex("000000012500")),
+        TlvNode.primitive(TAG_TRACK2_DATA, raw_mc_t2),
+        TlvNode.primitive(TAG_CARDHOLDER_NAME_EXT, raw_name_ext),
+        TlvNode.primitive(TAG_TXN_PIN_DATA, raw_pin),
+        TlvNode.primitive(0xDF7Fu32, raw_prop_df7f),
+        TlvNode.constructed(0xBF8101u32, [
+            TlvNode.primitive(0x9F7Eu32, raw_prop_9f7e),
+            TlvNode.primitive(TAG_AID, must_hex("A0000000041010")),
+            TlvNode.primitive(TAG_PAN, must_hex("41111191234F")),   // 11-digit PAN -> fail-closed
+            TlvNode.primitive(TAG_PAN, must_hex("411111981234")),   // 12-digit PAN -> fail-closed
+            TlvNode.primitive(TAG_PAN, must_hex("4119876541234F")), // 13-digit PAN -> 3+6*+4
+            TlvNode.primitive(TAG_PAN, must_hex("4111119876541111")), // 16-digit PAN -> 6+6*+4
+        ]),
+    ]
+
+    // Sensitivity check on unknown constructed container
+    assert max_tree_sensitivity([
+        TlvNode.constructed(0xBF8101u32, [TlvNode.primitive(TAG_AID, must_hex("A0000000041010"))]),
+    ]) == TagSensitivity.Public
+    assert max_tree_sensitivity([
+        TlvNode.constructed(0xBF8101u32, [TlvNode.primitive(0x9F7Eu32, raw_prop_9f7e)]),
+    ]) == TagSensitivity.Secret
+    assert max_tree_sensitivity(tree) == TagSensitivity.Secret
+
+    let redacted: Vec<TlvNode> = redact_sensitive_tlvs(tree)
+    assert redact_sensitive_tlvs(redacted) == redacted
+
+    let sentinel: Vec<u8> = b"********"
+    assert find_tag(redacted, TAG_TRACK2_DATA) == .Some(TlvNode.primitive(TAG_TRACK2_DATA, sentinel))
+    assert find_tag(redacted, TAG_CARDHOLDER_NAME_EXT) == .Some(TlvNode.primitive(TAG_CARDHOLDER_NAME_EXT, sentinel))
+    assert find_tag(redacted, TAG_TXN_PIN_DATA) == .Some(TlvNode.primitive(TAG_TXN_PIN_DATA, sentinel))
+    assert find_tag(redacted, 0xDF7Fu32) == .Some(TlvNode.primitive(0xDF7Fu32, sentinel))
+    assert find_tag(redacted, 0x9F7Eu32) == .Some(TlvNode.primitive(0x9F7Eu32, sentinel))
+
+    let redacted_hex: str = encode_hex(redacted)?
+    // Raw secret/unknown payloads and short PANs MUST NOT appear anywhere in redacted wire hex
+    assert !str_contains(redacted_hex, "5413330089601234")
+    assert !str_contains(redacted_hex, "4A41434B20445945")
+    assert !str_contains(redacted_hex, "041234FFFFFFFFFF")
+    assert !str_contains(redacted_hex, "DEADBEEFCAFEBABE")
+    assert !str_contains(redacted_hex, "1122334455667788")
+    assert !str_contains(redacted_hex, "41111191234F")
+    assert !str_contains(redacted_hex, "411111981234")
+    assert !str_contains(redacted_hex, "987654")
+    // Redacted 11/12/13/16-digit PANs in wire hex
+    assert str_contains(redacted_hex, "5A06FFFFFFFFFFFF")
+    assert str_contains(redacted_hex, "5A074110000001234F")
+    assert str_contains(redacted_hex, "5A084111110000001111")
+    // Allowlisted Public tags pass through cleanly
+    assert str_contains(redacted_hex, "9F2608A1B2C3D4E5F60718")
+    assert str_contains(redacted_hex, "9F36020042")
+    assert str_contains(redacted_hex, "82025C00")
+    assert str_contains(redacted_hex, "95058000048000")
+    assert str_contains(redacted_hex, "9F0206000000012500")
+    assert str_contains(redacted_hex, "4F07A0000000041010")
+
+    let log_raw: str = format_redacted_summary(tree)
+    let log_red: str = format_redacted_summary(redacted)
+    assert log_raw == log_red
+    assert str_contains(log_raw, "9F6B=[REDACTED_TRACK2]")
+    assert str_contains(log_raw, "9F0B=[REDACTED_NAME]")
+    assert str_contains(log_raw, "99=[REDACTED_PIN]")
+    assert str_contains(log_raw, "DF7F=[REDACTED]")
+    assert str_contains(log_raw, "9F7E=[REDACTED]")
+    assert str_contains(log_raw, "5A=[REDACTED_PAN] 5A=[REDACTED_PAN] 5A=411******1234 5A=411111******1111")
+    assert str_contains(log_raw, "9F26=A1B2C3D4E5F60718")
+    assert str_contains(log_raw, "9F36=0042")
+    assert str_contains(log_raw, "82=5C00")
+    assert str_contains(log_raw, "95=8000048000")
+    assert str_contains(log_raw, "9F02=000000012500")
+    assert str_contains(log_raw, "4F=A0000000041010")
+    assert !str_contains(log_raw, "541333")
+    assert !str_contains(log_raw, "DEADBEEF")
+    assert !str_contains(log_raw, "1122334455667788")
+    assert !str_contains(log_raw, "041234")
+    assert !str_contains(log_raw, "4A41434B")
 }
 
 // =============================================================================
