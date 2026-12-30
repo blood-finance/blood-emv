@@ -2,13 +2,13 @@
 
 **A pure, deterministic, zero-capability (`caps: []`) EMV BER-TLV parser, canonical encoder, ISO 8583 DE55 ICC tag registry, and fail-closed PCI redactor written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and **not** a substitute for EMVCo L2/L3 kernel certification, PCI-DSS certification, HSM cryptogram verification, encryption, or full cardholder data environment (CDE) controls. Do not deploy to production cardholder data environments without an independent security and PCI-DSS assessment.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and **not** a substitute for EMVCo L2/L3 kernel certification, PCI-DSS certification, HSM cryptogram verification, encryption, or full cardholder data environment (CDE) controls. Do not deploy to production cardholder data environments without an independent security and PCI-DSS assessment.
 
 Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations**.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 12/12 VM & `-O3` native · `--guard=underflow` · `--asan` |
